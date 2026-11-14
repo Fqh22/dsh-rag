@@ -22,6 +22,11 @@ _ISO = Path(tempfile.mkdtemp(prefix="dshrag-v5-iso-"))
 os.environ["DSH_RAG_PROJECTS_ROOT"] = str(_ISO / "projects")
 os.environ["DSH_RAG_HANDOFFS_ROOT"] = str(_ISO / "handoffs")
 os.environ["DSH_RAG_EMBED"] = "off"
+# v5 锁的是 pack 各段的**顺序**（基线 → 长期事实 → 当前状态）。
+# 而 facts 段自 4633917 起受 project 归属闸门控制、默认不进 pack，
+# 不显式打开的话 index("长期事实") 会直接抛 ValueError。
+# 用不带 DSH_ 前缀的那个名字：stdio 桥会剥掉所有 DSH_* 变量。
+os.environ["RAG_PROJECT_AUTHORITY"] = "on"
 
 PASS = 0
 FAIL = 0

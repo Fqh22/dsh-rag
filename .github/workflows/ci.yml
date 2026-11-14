@@ -35,6 +35,7 @@ jobs:
           python scripts/selftest_doctor_inject.py
           python scripts/selftest_replay.py
           python scripts/selftest_pack.py
+          python scripts/selftest_srcdigest.py
           python scripts/selftest_v5.py
           python scripts/selftest_v6.py
           python scripts/selftest_store.py
