@@ -997,6 +997,28 @@ class Store:
                 pass
 
     # ----------------------------------------------------------------- pack
+    def project_authority(self) -> bool:
+        """`project` 键是否可信到能拿来**决定注入什么**。
+
+        2026-11-14 普查（scripts/session_census.py）：
+
+        - `workspace.json` 只有 1 个 workspace，`sessionIds` 账本之外无归属；
+        - 47 条会话首行 `cwd` **全是同一个值**，`Projects` 目录名不是实际来源；
+        - 因此 `archive.py` 写进 `sessions.project` 的**全是内容推断值**。
+
+        在这样的环境里，按 `project` 查出来的 facts 是「另一个项目的回忆」——
+        注入它比不注入更糟：它会把开场带向错的现场，而且没有任何报错。
+
+        升格需要两个都成立（缺一不可）：
+          1. 实测：UI 选中项目 workspace 后，新会话首行 `cwd` 变成项目路径；
+          2. 改动：`archive.py` 写入源改为 反查 workspace 账本 的 sessionIds。
+
+        在那之前默认关闭，用环境变量显式打开：
+            DSH_RAG_PROJECT_AUTHORITY=1
+        """
+        return os.environ.get("DSH_RAG_PROJECT_AUTHORITY", "0").strip().lower() in (
+            "1", "true", "yes", "on")
+
     def facts_for_pack(self, project: str, limit: int = 40) -> list[Memory]:
         """长期事实：只取 active 的 decision/pitfall/fact/todo，**按 id 升序**。
 
@@ -1023,7 +1045,10 @@ class Store:
         project = self.normalize_project(project)
         cp = self.get_checkpoint(project)
         h = self.get_handoff(project)
-        facts = self.facts_for_pack(project, fact_limit)
+        # 闸门在注入层，不在文本层：project 键不可信时，facts 段根本不进上下文。
+        # 写一句「别信这些 facts」是没用的——模型没有执行者，而注入是自动的。
+        authority = self.project_authority()
+        facts = self.facts_for_pack(project, fact_limit) if authority else []
         pack = card_mod.build_pack(
             project,
             card=h.content if h else None,
@@ -1034,6 +1059,7 @@ class Store:
         )
         sess = self.latest_session(project)
         pack["project"] = project
+        pack["projectAuthority"] = authority
         pack["hasHandoff"] = bool(h)
         pack["checkpoint"] = bool(cp)
         pack["factCount"] = len(facts)

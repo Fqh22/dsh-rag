@@ -32,11 +32,40 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def pack_audit(project: str, budget: int = 1200) -> None:
+    """第七段：pack 实际注入了什么。闸门是否生效，要有机器判据。"""
+    print("\n== 7. pack 注入审计（project=%s）==" % project)
+    try:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+        import store as store_mod
+
+        s = store_mod.Store()
+        pack = s.handoff_pack(project, budget_tokens=budget)
+    except Exception as e:  # noqa: BLE001
+        print("  跳过：%s" % e)
+        return
+
+    auth = pack.get("projectAuthority")
+    print("  projectAuthority = %s" % auth)
+    print("  factCount        = %s" % pack.get("factCount"))
+    text = pack.get("text") or ""
+    hits = [p for p in ("[decision]", "[pitfall]", "[fact]", "[todo]",
+                        "目录名为权威", "以 Projects") if p in text]
+    print("  facts/旧假设残留 = %s" % ("无" if not hits else ", ".join(hits)))
+    if auth:
+        print("  判据: authority=True，facts 允许注入")
+    else:
+        print("  判据: authority=False 时残留必须为「无」，否则闸门没生效")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     home = Path.home() / ".dsh"
     ap.add_argument("--sessions", default=str(home / "sessions"))
     ap.add_argument("--workspace-json", default=str(home / "storages" / "workspace.json"))
+    ap.add_argument("--audit-project", default="dsh-rag",
+                    help="第七段审计用的项目名；传空串跳过")
     args = ap.parse_args()
 
     files = sorted(Path(args.sessions).rglob("session*.jsonl*"))
@@ -122,6 +151,9 @@ def main() -> None:
             wid, w.get("title"), len(w.get("sessionIds") or [])))
     print("  提示：cwd 分布只有 1 个值时，resolveByPath 解析不出项目——")
     print("        项目归属在任何权威数据源里都不存在，只能标 inferred/unscoped。")
+
+    if args.audit_project:
+        pack_audit(args.audit_project)
 
 
 if __name__ == "__main__":

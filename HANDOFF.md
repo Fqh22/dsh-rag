@@ -45,6 +45,20 @@
 **静默偏差**：`recall` 把 `project` 当过滤条件。键错了，记忆会被**静默排除**，不报错、不提示。
 判据：写一条带独特字符串的记忆标 `project=A`，从 `project=B` 的会话 `recall` 那个词，看是否被过滤。
 
+### 注入闸门（已实现，2026-11-14）
+
+`store.project_authority()` 读环境变量 `DSH_RAG_PROJECT_AUTHORITY`，**默认关**。
+为 `false` 时，`handoff_pack` 在**组装阶段**就把 facts 段清空——不是写一句「别信这些」，
+是根本不注入。
+
+为什么必须是闸门而不是文本：`card.build_pack` 的注入是自动的，写一句免责没有执行者；
+而错卡来自自动注入，不是来自卡。
+
+判据（机器可判，不靠人读）：`session_census.py` 第七段，`authority=False` 时
+`facts/旧假设残留` 必须为「无」。
+
+打开方式：两个升格条件都满足后，设 `DSH_RAG_PROJECT_AUTHORITY=1`。
+
 ## 3. 两个升格条件（都未完成）
 
 `project` 要重新能当过滤键，两个都要成立：
@@ -55,6 +69,8 @@
    **尚未改动**。
 
 **少一个，静默过滤就还在。**
+
+两个都满足后，再把 `DSH_RAG_PROJECT_AUTHORITY` 设为 `1`——闸门才打开，facts 才允许进 pack。
 
 ## 4. 反向清单（最容易在下次开场被重新提出）
 
@@ -83,6 +99,7 @@
 python scripts/session_census.py
 ```
 
-输出六段：事件类型、每会话 events、转折点候选、首行 version、首行 cwd 分布、workspace 账本。
+输出六段：事件类型、每会话 events、转折点候选、首行 version、首行 cwd 分布、workspace 账本；
+**第七段是 pack 注入审计**（`--audit-project`，默认 `dsh-rag`），检查闸门是否真的把 facts 拦下。
 
 依赖：`zstandard`（已在 `requirements.txt`）。

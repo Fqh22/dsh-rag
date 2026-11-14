@@ -482,6 +482,11 @@ def tool_handoff_pack(args: dict[str, Any]) -> dict[str, Any]:
     )
     # 元信息放**末尾**：它在 pack 之外，别去污染缓存前缀
     tail = ["", "---", f"（{card_mod.describe_pack_header(pack)}）"]
+    if not pack.get("projectAuthority", True):
+        # 闸门是自动的，但这句要让人/模型知道「没有 facts 是被拦掉的，不是没有记忆」——
+        # 否则它会去 recall(project=...) 找补，而那正是会静默排除记忆的那条路。
+        tail.append("（project 归属未校验：facts 段已被闸门拦下，不是没有记忆；"
+                    "要查请直接读仓库根的 HANDOFF.md）")
     if pack.get("resume", {}).get("advice"):
         tail.append(f"（续接建议：{pack['resume']['advice']}）")
     if not pack["hasHandoff"] and not pack["checkpoint"]:
