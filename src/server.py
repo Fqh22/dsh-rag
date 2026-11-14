@@ -9,10 +9,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -43,8 +45,32 @@ def _code_rev() -> str:
         return "?"
 
 
+def _src_digest() -> str:
+    """`src/` 的内容摘要——判「进程加载的代码」是否等于「磁盘上的代码」。
+
+    `codeRev`（git HEAD）代表不了这件事：启动时工作区若有未提交改动，
+    进程加载的是 HEAD + 改动，而 codeRev 只报 HEAD；commit 间 diff 也会
+    因此判成「等价」，把没换血的情况盖住。
+
+    按路径排序、逐文件哈希内容：文档和脚本提交不影响它，任何 src/ 改动
+    （含新增文件）立刻让它变。
+    """
+    try:
+        root = Path(__file__).resolve().parent
+        h = hashlib.sha256()
+        files = sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+        for p in files:
+            h.update(p.relative_to(root).as_posix().encode())
+            h.update(p.read_bytes())
+        return h.hexdigest()[:12]
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
 CODE_REV = _code_rev()
+SRC_DIGEST = _src_digest()
 SERVER_PID = os.getpid()
+SERVER_STARTED = int(time.time())
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
@@ -506,9 +532,10 @@ def tool_handoff_pack(args: dict[str, Any]) -> dict[str, Any]:
     )
     # 元信息放**末尾**：它在 pack 之外，别去污染缓存前缀
     tail = ["", "---", f"（{card_mod.describe_pack_header(pack)}）"]
-    # 运行态指纹：改完代码没换血时，这里会显示旧 commit / 旧 pid。
+    # 运行态指纹：改完代码没换血时，这里会显示旧 commit / 旧摘要 / 旧 pid。
     tail.append(
-        f"（server pid={SERVER_PID} · codeRev={CODE_REV} · "
+        f"（server pid={SERVER_PID} · codeRev={CODE_REV} · srcDigest={SRC_DIGEST} · "
+        f"startedAt={SERVER_STARTED} · "
         f"authority={'on' if pack.get('projectAuthority', True) else 'off'}）")
     if not pack.get("projectAuthority", True):
         # 闸门是自动的，但这句要让人/模型知道「没有 facts 是被拦掉的，不是没有记忆」——

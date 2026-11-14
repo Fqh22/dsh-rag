@@ -46,17 +46,22 @@ def _head_rev(repo: Path) -> str:
         return "?"
 
 
-def _src_changed(repo: Path, a: str, b: str) -> bool | None:
-    """a..b 之间 src/ 有没有改动。None = 问不出来（rev 无效/无 git）。"""
+def _src_digest(src_dir: Path) -> str:
+    """与 server._src_digest 同口径：按路径排序、逐文件哈希内容。
+
+    为什么不用 commit 比：启动时工作区若有未提交改动，进程加载的是 HEAD+改动，
+    commit 间 diff 会是空的，判成「等价」——那正是要防的静默状态。
+    """
     try:
-        out = subprocess.run(
-            ["git", "-C", str(repo), "diff", "--name-only", "%s..%s" % (a, b), "--", "src/"],
-            capture_output=True, text=True, timeout=5)
-        if out.returncode != 0:
-            return None
-        return bool((out.stdout or "").strip())
+        import hashlib
+        h = hashlib.sha256()
+        files = sorted(p for p in Path(src_dir).rglob("*.py") if "__pycache__" not in p.parts)
+        for p in files:
+            h.update(p.relative_to(src_dir).as_posix().encode())
+            h.update(p.read_bytes())
+        return h.hexdigest()[:12]
     except Exception:  # noqa: BLE001
-        return None
+        return "?"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -90,34 +95,34 @@ def pack_audit(project: str, data_dir: Path) -> None:
         text = live.read_text(encoding="utf-8", errors="replace")
         m_pid = re.search(r"server pid=(\d+)", text)
         m_rev = re.search(r"codeRev=([0-9a-f?]{4,})", text)
+        m_dig = re.search(r"srcDigest=([0-9a-f?]{6,})", text)
+        m_start = re.search(r"startedAt=(\d+)", text)
         m_auth = re.search(r"authority=(on|off)", text)
         pid = int(m_pid.group(1)) if m_pid else 0
         rev = m_rev.group(1) if m_rev else "?"
-        age_min = (time.time() - live.stat().st_mtime) / 60.0
+        started = int(m_start.group(1)) if m_start else 0
+        mtime = live.stat().st_mtime
 
-        # 三验：缺一条就不能叫「运行态」，否则就是把上一次落盘结果当现场
-        # （2026-11-14 同一形状的第四次变体：载体从进程换成了文件）。
-        # codeRev 这条放宽成「src/ 无差异」：只改文档/脚本的 commit 不会改变
-        # server 行为，为它重启一次整个 DSH 不划算，但也不能假装进程是最新的。
-        same = bool(rev != "?" and head != "?"
-                    and (head.startswith(rev) or rev.startswith(head)))
-        note = "%s / %s" % (rev, head)
-        if not same and rev != "?" and head != "?":
-            ch = _src_changed(repo, rev, head)
-            if ch is False:
-                same = True
-                note += "（src/ 无差异，仅文档/脚本）"
-            elif ch is True:
-                note += "（src/ 有改动 → 必须换血）"
+        # 三验。核心是 srcDigest——它比 commit 更接近「进程到底加载了什么」：
+        # 文档/脚本提交不影响它；任何 src/ 改动（含新增文件、未提交）立刻让它变。
+        local_digest = _src_digest(repo / "src")
+        got_digest = m_dig.group(1) if m_dig else "?"
+        same = bool(got_digest != "?" and local_digest != "?" and got_digest == local_digest)
+        fresh = bool(started and mtime > started)
         checks = [
             ("PID 存活", _pid_alive(pid), str(pid)),
-            ("server 代码与 HEAD 等价", same, note),
-            ("last_pack 新鲜（≤30min）", age_min <= 30, "%.0f 分钟前" % age_min),
+            ("srcDigest 与磁盘一致", same,
+             "%s / %s" % (got_digest, local_digest)),
+            ("last_pack 晚于进程启动", fresh,
+             ("%s vs %s" % (time.strftime("%H:%M:%S", time.localtime(mtime)),
+                            time.strftime("%H:%M:%S", time.localtime(started))))
+             if started else "无 startedAt"),
         ]
         ok = all(c[1] for c in checks)
         print("  来源: %s" % ("运行态（三验通过）" if ok else "⚠ 文件存在但校验未过"))
         for name, good, detail in checks:
             print("    %s %-26s %s" % ("✓" if good else "✗", name, detail))
+        print("  codeRev = %s（参考；HEAD = %s）" % (rev, head))
         print("  authority = %s" % (m_auth.group(1) if m_auth else "?"))
         hits = [p for p in ("[decision]", "[pitfall]", "[fact]", "[todo]") if p in text]
         print("  facts 段残留 = %s" % ("无" if not hits else ", ".join(hits)))
