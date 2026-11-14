@@ -14,7 +14,11 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
+import re
 import statistics
+import subprocess
+import time
 from pathlib import Path
 
 try:
@@ -42,6 +46,20 @@ def _head_rev(repo: Path) -> str:
         return "?"
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"],
+                                 capture_output=True, text=True, timeout=5)
+            return str(pid) in (out.stdout or "")
+        os.kill(pid, 0)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def pack_audit(project: str, data_dir: Path) -> None:
     """第七段：pack 到底注入了什么，以及**服务进程是不是新代码**。
 
@@ -57,19 +75,32 @@ def pack_audit(project: str, data_dir: Path) -> None:
 
     if live.exists():
         text = live.read_text(encoding="utf-8", errors="replace")
-        print("  来源: 运行态（%s，%d 字节）" % (live, len(text)))
-        import re as _re
-        m = _re.search(r"codeRev=([0-9a-f?]{4,})", text)
-        rev = m.group(1) if m else "?"
-        print("  当前 HEAD = %s / last_pack codeRev = %s" % (head, rev))
-        if rev != "?" and head != "?" and not head.startswith(rev) and not rev.startswith(head):
-            print("  ✗ 进程未换血：last_pack 来自 %s，磁盘已是 %s" % (rev, head))
-        else:
-            print("  ✓ 运行态与磁盘一致")
-        auth = _re.search(r"authority=(on|off)", text)
-        print("  authority = %s" % (auth.group(1) if auth else "?"))
+        m_pid = re.search(r"server pid=(\d+)", text)
+        m_rev = re.search(r"codeRev=([0-9a-f?]{4,})", text)
+        m_auth = re.search(r"authority=(on|off)", text)
+        pid = int(m_pid.group(1)) if m_pid else 0
+        rev = m_rev.group(1) if m_rev else "?"
+        age_min = (time.time() - live.stat().st_mtime) / 60.0
+
+        # 三验：缺一条就不能叫「运行态」，否则就是把上一次落盘结果当现场
+        # （2026-11-14 同一形状的第四次变体：载体从进程换成了文件）。
+        checks = [
+            ("PID 存活", _pid_alive(pid), str(pid)),
+            ("codeRev 与 HEAD 一致",
+             bool(rev != "?" and head != "?"
+                  and (head.startswith(rev) or rev.startswith(head))),
+             "%s / %s" % (rev, head)),
+            ("last_pack 新鲜（≤30min）", age_min <= 30, "%.0f 分钟前" % age_min),
+        ]
+        ok = all(c[1] for c in checks)
+        print("  来源: %s" % ("运行态（三验通过）" if ok else "⚠ 文件存在但校验未过"))
+        for name, good, detail in checks:
+            print("    %s %-26s %s" % ("✓" if good else "✗", name, detail))
+        print("  authority = %s" % (m_auth.group(1) if m_auth else "?"))
         hits = [p for p in ("[decision]", "[pitfall]", "[fact]", "[todo]") if p in text]
         print("  facts 段残留 = %s" % ("无" if not hits else ", ".join(hits)))
+        if not ok:
+            print("  判据: 校验未过时不当运行态用；让服务进程再调一次 handoff_pack")
     else:
         print("  来源: 代码态（本地 import，⚠ 不是服务进程）")
         try:

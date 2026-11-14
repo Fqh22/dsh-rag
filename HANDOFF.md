@@ -57,7 +57,23 @@
 判据（机器可判，不靠人读）：`session_census.py` 第七段，`authority=False` 时
 `facts/旧假设残留` 必须为「无」。
 
-打开方式：两个升格条件都满足后，设 `DSH_RAG_PROJECT_AUTHORITY=1`。
+打开方式：两个升格条件都满足后，设 `RAG_PROJECT_AUTHORITY=1`。
+
+**它必须写在 profile 的 `config.env` 里，不能靠系统环境变量**：DSH 的 stdio 子进程
+环境是**配置白名单**（实测 `env:` 里原本只有 `PYTHONIOENCODING` / `PYTHONUTF8`），
+系统里设的变量传不进去。当前两个 profile（desktop / web）都已显式写 `RAG_PROJECT_AUTHORITY: '0'`。
+
+### 运行态卫生（2026-11-14）
+
+改完代码 ≠ 在跑。stdio MCP 进程不热重载。三件配套：
+
+1. server 启动时记 `CODE_REV`（git HEAD）与 `SERVER_PID`，每个 `handoff_pack` 返回体尾部带出来；
+2. 每次调用落一份 `data/last_pack.txt`；
+3. census 第七段用它做**运行态**审计，但必须走**三验**——PID 存活、`codeRev` 与 HEAD 一致、
+   文件新鲜（≤30min）。缺一条就退回「代码态」，不给绿勾。
+
+换血（重启 DSH 或改 MCP 配置行触发重连）之后，**必须让服务进程真实调一次 `handoff_pack`**，
+否则 `last_pack.txt` 还是上一个进程写的。
 
 ## 3. 两个升格条件（都未完成）
 
