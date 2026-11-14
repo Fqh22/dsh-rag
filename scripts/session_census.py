@@ -51,11 +51,24 @@ def _src_digest(src_dir: Path) -> str:
 
     为什么不用 commit 比：启动时工作区若有未提交改动，进程加载的是 HEAD+改动，
     commit 间 diff 会是空的，判成「等价」——那正是要防的静默状态。
+
+    覆盖 src/ 下**所有文件**（不只 .py），只排除缓存与备份
+    （__pycache__ / *.pyc / *.bak*）：它们不被进程加载，纳入只会制造噪声。
+    路径不存在返回 "?"，不能伪装成「摘要不一致」让人误以为要换血。
     """
+    def _digestable(p: Path) -> bool:
+        return not (
+            "__pycache__" in p.parts
+            or p.suffix == ".pyc"
+            or ".bak" in p.name
+        )
+
     try:
+        if not Path(src_dir).is_dir():
+            return "?"
         import hashlib
         h = hashlib.sha256()
-        files = sorted(p for p in Path(src_dir).rglob("*.py") if "__pycache__" not in p.parts)
+        files = sorted(p for p in Path(src_dir).rglob("*") if p.is_file() and _digestable(p))
         for p in files:
             h.update(p.relative_to(src_dir).as_posix().encode())
             h.update(p.read_bytes())
@@ -108,14 +121,18 @@ def pack_audit(project: str, data_dir: Path) -> None:
         local_digest = _src_digest(repo / "src")
         got_digest = m_dig.group(1) if m_dig else "?"
         same = bool(got_digest != "?" and local_digest != "?" and got_digest == local_digest)
-        fresh = bool(started and mtime > started)
+        # 上限必须保留：startedAt 与 mtime 同源于这个 live 文件（自证），
+        # 只判「晚于启动」会让几天前写的 pack 也算新鲜——正是要防的形状。
+        age_min = (time.time() - mtime) / 60.0
+        fresh = bool(started and mtime > started and age_min <= 30)
         checks = [
             ("PID 存活", _pid_alive(pid), str(pid)),
             ("srcDigest 与磁盘一致", same,
              "%s / %s" % (got_digest, local_digest)),
-            ("last_pack 晚于进程启动", fresh,
-             ("%s vs %s" % (time.strftime("%H:%M:%S", time.localtime(mtime)),
-                            time.strftime("%H:%M:%S", time.localtime(started))))
+            ("last_pack 新鲜（晚于启动且 ≤30min）", fresh,
+             ("%s vs %s（%.0f 分钟前）" % (time.strftime("%H:%M:%S", time.localtime(mtime)),
+                                          time.strftime("%H:%M:%S", time.localtime(started)),
+                                          age_min))
              if started else "无 startedAt"),
         ]
         ok = all(c[1] for c in checks)

@@ -52,13 +52,25 @@ def _src_digest() -> str:
     进程加载的是 HEAD + 改动，而 codeRev 只报 HEAD；commit 间 diff 也会
     因此判成「等价」，把没换血的情况盖住。
 
-    按路径排序、逐文件哈希内容：文档和脚本提交不影响它，任何 src/ 改动
-    （含新增文件）立刻让它变。
+    覆盖 src/ 下**所有文件**（不只 .py），只排除缓存与备份
+    （__pycache__ / *.pyc / *.bak*）：它们不被进程加载，纳入只会制造噪声。
+
+    与 scripts/session_census.py::_src_digest 必须逐字同口径——
+    改一处必须同时改另一处，否则两边摘要永远不相等。
     """
+    def _digestable(p: Path) -> bool:
+        return not (
+            "__pycache__" in p.parts
+            or p.suffix == ".pyc"
+            or ".bak" in p.name
+        )
+
     try:
         root = Path(__file__).resolve().parent
+        if not root.is_dir():
+            return "?"
         h = hashlib.sha256()
-        files = sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+        files = sorted(p for p in root.rglob("*") if p.is_file() and _digestable(p))
         for p in files:
             h.update(p.relative_to(root).as_posix().encode())
             h.update(p.read_bytes())
