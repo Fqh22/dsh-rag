@@ -1,11 +1,14 @@
-# dsh-rag — DSH 跨会话项目记忆库
+# dsh-rag — DSH 跨会话交接 + 记忆归档
 
 [![ci](https://github.com/Fqh22/dsh-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/Fqh22/dsh-rag/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/dsh-rag-panel)](https://www.npmjs.com/package/dsh-rag-panel)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-给 DeepSeek Harness 加一层**按项目分类的长期记忆**：会话变长归档、新开会话时，
-不用再从头交接一遍。
+给 DeepSeek Harness 加一层**跨会话交接**：会话变长归档、新开会话时，读一张卡就能接着干。
+
+> **名字里的 `rag` 是历史遗留**（最早想做检索增强），当前核心是**交接卡**：
+> 会话级状态 + 会话原文指针。检索层保留，但 `project` 键未校验时默认不参与开场注入。
+> 三个被数据否掉的方向（建项目史 / 自建回放器 / 避坑推送）连同数字见仓库根 `HANDOFF.md`。
 
 形态：本地 MCP server（stdio / HTTP）+ 会话归档守护 + 面板插件。**数据全部留在本机**；
 只有向量化默认要联网（智谱 embedding），可切本地模型或完全关闭。
