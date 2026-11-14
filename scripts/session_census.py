@@ -46,6 +46,19 @@ def _head_rev(repo: Path) -> str:
         return "?"
 
 
+def _src_changed(repo: Path, a: str, b: str) -> bool | None:
+    """a..b 之间 src/ 有没有改动。None = 问不出来（rev 无效/无 git）。"""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--name-only", "%s..%s" % (a, b), "--", "src/"],
+            capture_output=True, text=True, timeout=5)
+        if out.returncode != 0:
+            return None
+        return bool((out.stdout or "").strip())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -84,12 +97,21 @@ def pack_audit(project: str, data_dir: Path) -> None:
 
         # 三验：缺一条就不能叫「运行态」，否则就是把上一次落盘结果当现场
         # （2026-11-14 同一形状的第四次变体：载体从进程换成了文件）。
+        # codeRev 这条放宽成「src/ 无差异」：只改文档/脚本的 commit 不会改变
+        # server 行为，为它重启一次整个 DSH 不划算，但也不能假装进程是最新的。
+        same = bool(rev != "?" and head != "?"
+                    and (head.startswith(rev) or rev.startswith(head)))
+        note = "%s / %s" % (rev, head)
+        if not same and rev != "?" and head != "?":
+            ch = _src_changed(repo, rev, head)
+            if ch is False:
+                same = True
+                note += "（src/ 无差异，仅文档/脚本）"
+            elif ch is True:
+                note += "（src/ 有改动 → 必须换血）"
         checks = [
             ("PID 存活", _pid_alive(pid), str(pid)),
-            ("codeRev 与 HEAD 一致",
-             bool(rev != "?" and head != "?"
-                  and (head.startswith(rev) or rev.startswith(head))),
-             "%s / %s" % (rev, head)),
+            ("server 代码与 HEAD 等价", same, note),
             ("last_pack 新鲜（≤30min）", age_min <= 30, "%.0f 分钟前" % age_min),
         ]
         ok = all(c[1] for c in checks)
