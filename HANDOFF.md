@@ -69,8 +69,14 @@
 
 1. server 启动时记 `CODE_REV`（git HEAD）与 `SERVER_PID`，每个 `handoff_pack` 返回体尾部带出来；
 2. 每次调用落一份 `data/last_pack.txt`；
-3. census 第七段用它做**运行态**审计，但必须走**三验**——PID 存活、`codeRev` 与 HEAD 一致、
-   文件新鲜（≤30min）。缺一条就退回「代码态」，不给绿勾。
+3. census 第七段用它做**运行态**审计，三验：PID 存活、**`srcDigest` 与磁盘一致**、
+   `last_pack` 的 mtime 晚于 `startedAt`。缺一条就退回「代码态」，不给绿勾。
+
+**为什么用 `srcDigest` 而不是 `codeRev`**：`codeRev` 是启动时的 git HEAD，它代表不了
+「进程实际加载了什么」——启动时工作区若有未提交改动，进程加载的是 HEAD + 改动，
+commit 间 diff 却是空的，会把「没换血」盖住（2026-11-14 用未跟踪文件实测到）。
+`srcDigest` 是 `src/` 下按路径排序、逐文件哈希内容：文档/脚本提交不影响它，
+任何 `src/` 改动（含新增、未提交）立刻让它变。`codeRev` 只作参考。
 
 换血（重启 DSH 或改 MCP 配置行触发重连）之后，**必须让服务进程真实调一次 `handoff_pack`**，
 否则 `last_pack.txt` 还是上一个进程写的。
