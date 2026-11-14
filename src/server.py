@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import traceback
 from datetime import datetime
@@ -21,6 +23,28 @@ from store import DB_PATH, Store
 SERVER_NAME = "dsh-rag"
 SERVER_VERSION = "0.7.0"
 DEFAULT_PROTOCOL = "2025-06-18"
+
+
+def _code_rev() -> str:
+    """这个进程启动时磁盘上是哪个 commit。
+
+    为什么每个返回体都要带：改完代码 ≠ 在跑。stdio MCP 进程不会热重载，
+    只改磁盘、不换血，旧进程会一直服务。带 commit 之后，「没换血」会自己露出来，
+    不用再去比对进程启动时间。
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent.parent),
+             "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=3,
+        )
+        return (out.stdout or "").strip() or "?"
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+CODE_REV = _code_rev()
+SERVER_PID = os.getpid()
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
@@ -482,6 +506,10 @@ def tool_handoff_pack(args: dict[str, Any]) -> dict[str, Any]:
     )
     # 元信息放**末尾**：它在 pack 之外，别去污染缓存前缀
     tail = ["", "---", f"（{card_mod.describe_pack_header(pack)}）"]
+    # 运行态指纹：改完代码没换血时，这里会显示旧 commit / 旧 pid。
+    tail.append(
+        f"（server pid={SERVER_PID} · codeRev={CODE_REV} · "
+        f"authority={'on' if pack.get('projectAuthority', True) else 'off'}）")
     if not pack.get("projectAuthority", True):
         # 闸门是自动的，但这句要让人/模型知道「没有 facts 是被拦掉的，不是没有记忆」——
         # 否则它会去 recall(project=...) 找补，而那正是会静默排除记忆的那条路。
@@ -491,7 +519,14 @@ def tool_handoff_pack(args: dict[str, Any]) -> dict[str, Any]:
         tail.append(f"（续接建议：{pack['resume']['advice']}）")
     if not pack["hasHandoff"] and not pack["checkpoint"]:
         tail.append("（这个项目还没有交接卡；先干活，收尾时用 checkpoint_put 写一份）")
-    return _ok(pack["text"] + "\n".join(tail))
+    body = pack["text"] + "\n".join(tail)
+    # 落一份给 census 做**运行态**审计：它读的是这个进程真实组装的产物，
+    # 不是「本地 import 新代码」的模拟结果。
+    try:
+        (Path(DB_PATH).parent / "last_pack.txt").write_text(body, encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    return _ok(body)
 
 
 def tool_checkpoint_put(args: dict[str, Any]) -> dict[str, Any]:

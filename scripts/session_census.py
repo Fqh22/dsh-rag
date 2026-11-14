@@ -32,31 +32,62 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def pack_audit(project: str, budget: int = 1200) -> None:
-    """第七段：pack 实际注入了什么。闸门是否生效，要有机器判据。"""
-    print("\n== 7. pack 注入审计（project=%s）==" % project)
+def _head_rev(repo: Path) -> str:
     try:
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-        import store as store_mod
+        import subprocess
+        out = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=3)
+        return (out.stdout or "").strip() or "?"
+    except Exception:  # noqa: BLE001
+        return "?"
 
-        s = store_mod.Store()
-        pack = s.handoff_pack(project, budget_tokens=budget)
-    except Exception as e:  # noqa: BLE001
-        print("  跳过：%s" % e)
-        return
 
-    auth = pack.get("projectAuthority")
-    print("  projectAuthority = %s" % auth)
-    print("  factCount        = %s" % pack.get("factCount"))
-    text = pack.get("text") or ""
-    hits = [p for p in ("[decision]", "[pitfall]", "[fact]", "[todo]",
-                        "目录名为权威", "以 Projects") if p in text]
-    print("  facts/旧假设残留 = %s" % ("无" if not hits else ", ".join(hits)))
-    if auth:
-        print("  判据: authority=True，facts 允许注入")
+def pack_audit(project: str, data_dir: Path) -> None:
+    """第七段：pack 到底注入了什么，以及**服务进程是不是新代码**。
+
+    两个来源要分清：
+      - 运行态：server 每次 handoff_pack 会落一份 data/last_pack.txt；
+      - 代码态：本地 import 新代码、自己组装一份。
+    只有前者能回答「线上对不对」。
+    """
+    print("\n== 7. pack 注入审计（project=%s）==" % project)
+    repo = Path(__file__).resolve().parent.parent
+    head = _head_rev(repo)
+    live = Path(data_dir) / "last_pack.txt"
+
+    if live.exists():
+        text = live.read_text(encoding="utf-8", errors="replace")
+        print("  来源: 运行态（%s，%d 字节）" % (live, len(text)))
+        import re as _re
+        m = _re.search(r"codeRev=([0-9a-f?]{4,})", text)
+        rev = m.group(1) if m else "?"
+        print("  当前 HEAD = %s / last_pack codeRev = %s" % (head, rev))
+        if rev != "?" and head != "?" and not head.startswith(rev) and not rev.startswith(head):
+            print("  ✗ 进程未换血：last_pack 来自 %s，磁盘已是 %s" % (rev, head))
+        else:
+            print("  ✓ 运行态与磁盘一致")
+        auth = _re.search(r"authority=(on|off)", text)
+        print("  authority = %s" % (auth.group(1) if auth else "?"))
+        hits = [p for p in ("[decision]", "[pitfall]", "[fact]", "[todo]") if p in text]
+        print("  facts 段残留 = %s" % ("无" if not hits else ", ".join(hits)))
     else:
-        print("  判据: authority=False 时残留必须为「无」，否则闸门没生效")
+        print("  来源: 代码态（本地 import，⚠ 不是服务进程）")
+        try:
+            import sys
+            sys.path.insert(0, str(repo / "src"))
+            import store as store_mod
+
+            s = store_mod.Store()
+            pack = s.handoff_pack(project, budget_tokens=1200)
+            print("  projectAuthority = %s" % pack.get("projectAuthority"))
+            print("  factCount        = %s" % pack.get("factCount"))
+            text = pack.get("text") or ""
+            hits = [p for p in ("[decision]", "[pitfall]", "[fact]", "[todo]",
+                                "目录名为权威", "以 Projects") if p in text]
+            print("  facts/旧假设残留 = %s" % ("无" if not hits else ", ".join(hits)))
+        except Exception as e:  # noqa: BLE001
+            print("  跳过：%s" % e)
+        print("  提示: 让服务进程调一次 handoff_pack，本段才会转成运行态判据")
 
 
 def main() -> None:
@@ -66,6 +97,8 @@ def main() -> None:
     ap.add_argument("--workspace-json", default=str(home / "storages" / "workspace.json"))
     ap.add_argument("--audit-project", default="dsh-rag",
                     help="第七段审计用的项目名；传空串跳过")
+    ap.add_argument("--data-dir",
+                    default=str(Path(__file__).resolve().parent.parent / "data"))
     args = ap.parse_args()
 
     files = sorted(Path(args.sessions).rglob("session*.jsonl*"))
@@ -153,7 +186,7 @@ def main() -> None:
     print("        项目归属在任何权威数据源里都不存在，只能标 inferred/unscoped。")
 
     if args.audit_project:
-        pack_audit(args.audit_project)
+        pack_audit(args.audit_project, Path(args.data_dir))
 
 
 if __name__ == "__main__":

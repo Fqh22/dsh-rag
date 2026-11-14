@@ -1013,11 +1013,14 @@ class Store:
           1. 实测：UI 选中项目 workspace 后，新会话首行 `cwd` 变成项目路径；
           2. 改动：`archive.py` 写入源改为 反查 workspace 账本 的 sessionIds。
 
-        在那之前默认关闭，用环境变量显式打开：
-            DSH_RAG_PROJECT_AUTHORITY=1
+        在那之前默认关闭，用环境变量显式打开。**两个名字都认**：
+        `RAG_PROJECT_AUTHORITY` 优先——DSH 的 stdio 桥会剥掉所有 `DSH_*`
+        变量，用 `DSH_` 前缀等于「本地自测能开、线上开不了」。
         """
-        return os.environ.get("DSH_RAG_PROJECT_AUTHORITY", "0").strip().lower() in (
-            "1", "true", "yes", "on")
+        for key in ("RAG_PROJECT_AUTHORITY", "DSH_RAG_PROJECT_AUTHORITY"):
+            if os.environ.get(key, "").strip().lower() in ("1", "true", "yes", "on"):
+                return True
+        return False
 
     def facts_for_pack(self, project: str, limit: int = 40) -> list[Memory]:
         """长期事实：只取 active 的 decision/pitfall/fact/todo，**按 id 升序**。
