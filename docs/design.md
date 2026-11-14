@@ -59,11 +59,17 @@ dsh-rag/
 `status` 有四个值，语义别混：`active`（生效）、`superseded`（被新版本取代）、
 `draft`（待确认的草稿，不进检索）、`archived`（清理掉的，可 restore）。
 
-### 项目（目录是权威，表是登记簿）
+### 项目（登记簿是权威，`project` 键是推断值）
 
-`src/projects.py` 是项目身份的唯一来源：
+> **2026-11-14 实测修正**：本节旧版写「目录是权威」，但普查（`scripts/session_census.py`）
+> 发现所有会话首行的 `SessionHeader.cwd` **只有 `default-workspace` 一个值**——
+> `Projects` 目录名在实践中不是项目来源。`archive.py` 写进 `memories.project` 的是
+> **内容推断值**，未经任何独立校验。因此 `project` 当前只作展示元数据，
+> **不得作 `recall` 过滤条件、不得作写入依据**。详见仓库根 `HANDOFF.md` §2。
 
-- **权威来源** = `DSH_RAG_PROJECTS_ROOT`（默认 `~/Documents/Projects`）下的真实目录名（自动排除 `_cache`、`_tools` 这类 `_` 开头目录）
+`src/projects.py` 负责项目名的**归一与收敛**（不是归属判定）：
+
+- **名称来源** = `DSH_RAG_PROJECTS_ROOT`（默认 `~/Documents/Projects`）下的真实目录名（自动排除 `_cache`、`_tools` 这类 `_` 开头目录）
 - **保留名** = `工作区`（没归到项目上的零散会话）、`未归类`（空值兜底），不对应目录
 - **归一**：`trim` → 压缩空格 → 查别名表 → 大小写不敏感匹配（真实目录 ∪ 登记簿 ∪ 已有记忆）
 - **收敛**：归档从文本里猜项目名时，`Projects\my-api\` 会被收敛到 `my-api-server`；
