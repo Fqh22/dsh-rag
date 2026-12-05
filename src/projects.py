@@ -12,10 +12,15 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import local
 from typing import Any
 
 import paths
@@ -118,20 +123,97 @@ def resolve_known(candidate: str, pool: list[str] | None = None) -> str | None:
 
 
 def project_dir(name: str) -> Path | None:
-    """返回项目的目录（存在且可写才算）。保留名和未建目录的项目返回 None。"""
-    if name in RESERVED:
+    """返回共享根目录下的真实项目目录。"""
+    if name in RESERVED or not name or name.startswith(("_", ".")) or Path(name).name != name:
         return None
-    p = PROJECTS_ROOT / name
     try:
-        return p if p.is_dir() else None
-    except OSError:
+        p = PROJECTS_ROOT.resolve() / name
+        return p if p.is_dir() and p.resolve() == p else None
+    except (OSError, RuntimeError):
         return None
+
+
+HANDOFF_MARKER = "<!-- dsh-rag: shared-handoff -->"
+FILE_ONLY_MARKER = "<!-- dsh-rag: file-only -->"
+CHECKPOINT_MARKER = "<!-- dsh-rag: checkpoint -->"
+_LEGACY_STORE_NOTE = "> 由本地记忆服务（MCP）自动同步，数据源：`dsh-rag/data/memory.db`"
+MISSING_REVISION = "missing"
+_HELD_HANDOFF_LOCK = local()
+
+
+class HandoffConflict(ValueError):
+    """The caller needs to read the current handoff before replacing it."""
+
+
+def read_handoff_md(path: Path) -> tuple[str | None, str]:
+    """Read the published file and derive a revision from the same snapshot."""
+    if path.is_symlink():
+        raise OSError(f"交接看板是符号链接：{path}")
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None, MISSING_REVISION
+    return data.decode("utf-8-sig"), hashlib.sha256(data).hexdigest()
+
+
+def handoff_write_status(
+    text: str | None, revision: str, expected_revision: str | None, *, require_revision: bool,
+) -> str | None:
+    if text is not None and text.split("\n", 1)[0].strip() != HANDOFF_MARKER:
+        return "manual"
+    if expected_revision is not None and expected_revision != revision:
+        return "conflict"
+    if expected_revision is None and text is not None and (
+        require_revision or text.splitlines()[1:2] == [FILE_ONLY_MARKER]
+    ):
+        return "conflict"
+    return None
+
+
+def is_file_only_handoff(text: str | None) -> bool:
+    if text is None:
+        return False
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != HANDOFF_MARKER:
+        return False
+    if lines[1:2] == [CHECKPOINT_MARKER]:
+        return False
+    # Older file-only exports share the same heading but lack SQLite's source note.
+    return _LEGACY_STORE_NOTE not in lines[:7]
+
+
+@contextmanager
+def handoff_lock(path: Path):
+    # All protocol processes and the offline publisher use the same data root.
+    key = hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
+    held = getattr(_HELD_HANDOFF_LOCK, "keys", None)
+    if held is None:
+        held = _HELD_HANDOFF_LOCK.keys = set()
+    if key in held:
+        yield
+        return
+    directory = paths.DATA_ROOT / "handoff-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / key).open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
 
 
 def handoff_path(name: str) -> Path:
-    """交接卡 md 的落盘位置。
+    """交接看板 md 的落盘位置（统一单卡：HANDOFF.md）。
 
-    有项目目录 → `Projects\\<名>\\交接卡.md`（人可读、可纳入版本管理）
+    有项目目录 → `<PROJECTS_ROOT>\\<名>\\HANDOFF.md`（跨平台统一真相源，人可读、可进 git）
     没有 → 退回 `DSH_RAG_HANDOFFS_ROOT`（默认 data/handoffs），保证每个项目都有导出物
 
     两条路径都可被环境变量改：自测要用临时库，但导出是文件系统副作用，
@@ -139,24 +221,47 @@ def handoff_path(name: str) -> Path:
     """
     d = project_dir(name)
     if d is not None:
-        return d / "交接卡.md"
+        return d / "HANDOFF.md"
     safe = re.sub(r"[\\/:*?\"<>|]", "_", name) or "未命名"
     return paths.HANDOFFS_ROOT / f"{safe}.md"
 
 
-def write_handoff_md(name: str, content: str, updated_at: str) -> tuple[bool, str]:
-    """把交接卡写成 markdown。返回 (是否写入, 路径或原因)。"""
+def write_handoff_md(
+    name: str, content: str, updated_at: str, *, expected_revision: str | None = None,
+    file_only: bool = False, checkpoint: bool = False, require_revision: bool = False,
+) -> tuple[str, str]:
+    """Publish a managed card. Compare and replace under the same file lock."""
     path = handoff_path(name)
+    marker = f"{HANDOFF_MARKER}\n"
+    if checkpoint:
+        marker += f"{CHECKPOINT_MARKER}\n"
+    elif file_only:
+        marker += f"{FILE_ONLY_MARKER}\n"
     body = (
-        f"# {name} · 交接卡\n\n"
-        f"> 更新于 {updated_at}　·　由 dsh-rag 自动生成，手改会在下次写入时被覆盖\n"
-        f"> 数据源：`Projects\\dsh-rag\\data\\memory.db`\n\n"
-        f"---\n\n"
+        marker +
+        f"# {name} · 共享交接\n\n"
+        f"更新时间：{updated_at}\n\n"
         f"{content.strip()}\n"
     )
+    staged = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body, encoding="utf-8", newline="\n")
-        return True, str(path)
-    except OSError as exc:
-        return False, f"{type(exc).__name__}: {exc}"
+        with handoff_lock(path):
+            text, revision = read_handoff_md(path)
+            status = handoff_write_status(text, revision, expected_revision, require_revision=require_revision)
+            if status:
+                return status, str(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                dir=path.parent, prefix=".handoff-", suffix=".tmp", mode="w",
+                encoding="utf-8", newline="\n", delete=False,
+            ) as tmp:
+                staged = Path(tmp.name)
+                tmp.write(body)
+            staged.replace(path)
+        return "synced", str(path)
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        return "failed", f"{path}: {exc}"
+    finally:
+        if staged is not None:
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)

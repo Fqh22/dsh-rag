@@ -73,3 +73,21 @@ only = s2.recall("输入防抖 知识库索引", project="p", limit=5, kinds=["c
 print("   指定 kinds ->", len(only), "条")
 assert len(only) == 5 and all(m.kind == "changelog" for m in only), only
 print("   OK")
+
+# project_authority 是「闸门」的唯一开关，值解析错一次就会静默放行：
+# 环境变量读出来永远是 str，'0' 的真假取决于实现怎么写。
+print("\n-- project_authority: 只有显式真值才开 --")
+for key in ("RAG_PROJECT_AUTHORITY", "DSH_RAG_PROJECT_AUTHORITY"):
+    for val, want in (("0", False), ("false", False), ("no", False), ("off", False),
+                      ("", False), ("1", True), ("true", True), ("YES", True),
+                      (" on ", True)):
+        os.environ.pop("RAG_PROJECT_AUTHORITY", None)
+        os.environ.pop("DSH_RAG_PROJECT_AUTHORITY", None)
+        if val:
+            os.environ[key] = val
+        got = s2.project_authority()
+        assert got is want, f"{key}={val!r} -> {got}，期望 {want}"
+        print(f"  {key}={val!r:9} -> {got}")
+os.environ.pop("RAG_PROJECT_AUTHORITY", None)
+os.environ.pop("DSH_RAG_PROJECT_AUTHORITY", None)
+print("   OK")

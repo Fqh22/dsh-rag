@@ -26,7 +26,7 @@ sys.path.insert(0, str(SRC))
 
 import paths  # noqa: E402
 
-STATE = paths.DATA_ROOT / "watch-state.json"
+STATE = paths.WATCH_STATE
 INGEST_DAY = paths.DATA_ROOT / "ingest-day.json"
 LOCK = paths.DATA_ROOT / "watch.lock"
 LOG = ROOT / "logs" / "archive.log"

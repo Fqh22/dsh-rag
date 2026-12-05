@@ -17,6 +17,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,7 +61,8 @@ def post(port: int, payload, timeout=15):
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read())
+            raw = r.read()
+            return r.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         raw = e.read()
         try:
@@ -71,12 +73,18 @@ def post(port: int, payload, timeout=15):
 
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="dshrag-http-"))
+    project = tmp / "projects" / "shared"
+    project.mkdir(parents=True)
+    manual = project.parent / "manual"
+    manual.mkdir()
+    (manual / "HANDOFF.md").write_bytes("# 手工看板\n".encode("utf-8"))
     port = free_port()
     env = dict(os.environ)
     env.update({
         "PYTHONIOENCODING": "utf-8",
         "PYTHONPATH": str(SRC),
         "DSH_RAG_DB": str(tmp / "http.db"),
+        "DSH_RAG_DATA": str(tmp),
         "DSH_RAG_PROJECTS_ROOT": str(tmp / "projects"),
         "DSH_RAG_HANDOFFS_ROOT": str(tmp / "handoffs"),
         "DSH_RAG_EMBED": "off",
@@ -104,7 +112,7 @@ def main() -> int:
         check("服务在 20s 内就绪", ready)
         if not ready:
             return 1
-        check("healthz 带 server/version", health.get("server") == "dsh-rag" and bool(health.get("version")),
+        check("healthz 带 server/version", health.get("server") == "workspace-memory" and bool(health.get("version")),
               str(health))
 
         print("\n== 协议 ==")
@@ -112,7 +120,7 @@ def main() -> int:
                                  "params": {"protocolVersion": "2025-06-18", "capabilities": {}}})
         check("initialize 200", code == 200, str(code))
         check("协议版本回声", init["result"]["protocolVersion"] == "2025-06-18", str(init.get("result")))
-        check("serverInfo 正确", init["result"]["serverInfo"]["name"] == "dsh-rag")
+        check("serverInfo 正确", init["result"]["serverInfo"]["name"] == "workspace-memory")
 
         code, lst = post(port, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = {t["name"] for t in lst["result"]["tools"]}
@@ -125,7 +133,62 @@ def main() -> int:
         check("tools/call 能执行", "记忆总数" in text, text[:80])
 
         code, note = post(port, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-        check("通知返回 202（无响应体）", code == 202, str(code))
+        check("通知返回 202（无响应体）", code == 202 and note is None, str((code, note)))
+
+        sse_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/mcp", headers={"Accept": "text/event-stream"},
+        )
+        try:
+            with urllib.request.urlopen(sse_req, timeout=5) as r:
+                sse_status = r.status
+        except urllib.error.HTTPError as e:
+            sse_status = e.code
+        check("无 SSE 的 GET /mcp 返回 405", sse_status == 405, str(sse_status))
+
+        def call_tool(name, **arguments):
+            status, response = post(port, {
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })
+            assert status == 200, response
+            return response["result"]
+
+        write = call_tool("checkpoint_put", project="shared", goal="MCP 初始目标")
+        state = call_tool("handoff_get", project="shared")["structuredContent"]
+        target = project / "HANDOFF.md"
+        check("已发布看板与 MCP 一致", write["structuredContent"]["publication"]["status"] == "synced"
+              and state["markdown"] == target.read_text(encoding="utf-8"))
+
+        note = tmp / "reviewed.md"
+        note.write_text("CLI 确认的新摘要", encoding="utf-8")
+        subprocess.run([
+            str(PY), "-B", str(SRC / "cli.py"), "handoff_publish", "--project", "shared",
+            "--file", str(note), "--expected-revision", state["revision"],
+        ], env=env, check=True, capture_output=True, timeout=10)
+        latest = call_tool("handoff_get", project="shared")["structuredContent"]
+        check("CLI 新摘要对 MCP 可见", "CLI 确认的新摘要" in latest["markdown"]
+              and latest["markdown"] == target.read_text(encoding="utf-8"))
+
+        stale = call_tool("checkpoint_put", project="shared", goal="过时的写入", expected_revision=state["revision"])
+        check("拒绝旧版本，保留已发布文件", stale.get("isError", False)
+              and stale["structuredContent"]["publication"]["status"] == "conflict"
+              and target.read_text(encoding="utf-8") == latest["markdown"])
+        call_tool("checkpoint_put", project="shared", next=["接续 CLI 摘要"], expected_revision=latest["revision"])
+        check("采用 CLI 摘要后不继承旧结构化字段", "接续 CLI 摘要" in target.read_text(encoding="utf-8")
+              and "MCP 初始目标" not in target.read_text(encoding="utf-8"))
+
+        concurrent_revision = call_tool("handoff_get", project="shared")["structuredContent"]["revision"]
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            updates = [workers.submit(call_tool, "checkpoint_put", project="shared", goal=goal,
+                                      expected_revision=concurrent_revision) for goal in ("甲", "乙")]
+            statuses = sorted(result.result()["structuredContent"]["publication"]["status"] for result in updates)
+        check("两个客户端提交同一个版本，仅一个成功", statuses == ["conflict", "synced"], str(statuses))
+
+        skipped = call_tool("checkpoint_put", project="manual", goal="只保留在库里的草稿")
+        read = call_tool("handoff_get", project="manual")["structuredContent"]
+        check("明确回报手工看板跳过，读取仍以文件为准",
+              skipped["structuredContent"]["publication"]["status"] == "manual"
+              and read["markdown"] == "# 手工看板\n")
 
         code, batch = post(port, [
             {"jsonrpc": "2.0", "id": 4, "method": "ping"},

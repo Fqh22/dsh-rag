@@ -1,8 +1,8 @@
-"""路径解析：默认值按「用户主目录」推断，可用环境变量覆盖。
+"""路径解析：默认值相对于仓库位置，可用环境变量覆盖。
 
 为什么要单独一层：这个工具最早是给一台机器写的，路径直接写死在源码里。
 一旦要给别人用（或者放进公开仓库），写死的绝对路径既不可移植、也会泄露
-本机用户名。现在所有「项目根目录」都从这里取，默认 `~/Documents/Projects`，
+本机用户名。现在所有「项目根目录」都从这里取，默认使用仓库父目录，
 想换位置就设 `DSH_RAG_PROJECTS_ROOT`。
 """
 from __future__ import annotations
@@ -23,11 +23,14 @@ REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 
 # 运行期数据（memory.db、备份、changelog 状态）。自测用 DSH_RAG_DATA 指到临时目录。
 DATA_ROOT: Path = _env_path("DSH_RAG_DATA", REPO_ROOT / "data")
+WATCH_STATE: Path = DATA_ROOT / "watch-state.json"
 
-# 被记忆的项目都放在这个目录下，一个子目录 = 一个项目
+# 被记忆的项目都放在这个目录下，一个子目录 = 一个项目。
+# 默认指向本仓库的父目录。
+# 可用 DSH_RAG_PROJECTS_ROOT 覆盖。
 PROJECTS_ROOT: Path = _env_path(
     "DSH_RAG_PROJECTS_ROOT",
-    Path.home() / "Documents" / "Projects",
+    REPO_ROOT.parent,
 )
 
 # 没有项目目录时，交接卡导出的位置。

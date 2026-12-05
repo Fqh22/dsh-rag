@@ -7,12 +7,15 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-tmp = Path(tempfile.mkdtemp(prefix="dshrag-proj-"))
+scratch = tempfile.TemporaryDirectory(prefix="dshrag-proj-")
+tmp = Path(scratch.name)
+os.environ["DSH_RAG_DATA"] = str(tmp)
 os.environ["DSH_RAG_DB"] = str(tmp / "t.db")
 # 自建 fixture：归一测试不能依赖「本机恰好有个 dsh-rag 目录」，
 # 否则在 CI / 别人的机器上第一条断言就挂。顺带把导出目录也隔离掉。
@@ -27,10 +30,9 @@ import projects as P  # noqa: E402
 from store import Store  # noqa: E402
 
 TEST_PROJ = "__selftest_proj__"
-made: list[Path] = []
 
 
-def main() -> int:
+def main(s: Store) -> int:
     failed = 0
 
     def check(name, fn):
@@ -82,12 +84,10 @@ def main() -> int:
     check("未知项目保留原名", t7)
 
     print("== 交接卡按项目 ==")
-    s = Store()
 
     def t8():
         s.put_handoff(TEST_PROJ, "第一版内容")
         md = P.handoff_path(TEST_PROJ)
-        made.append(md)
         assert md.is_file(), f"md 没生成: {md}"
 
     check("写交接卡会落 md", t8)
@@ -163,17 +163,13 @@ def main() -> int:
 
     check("有卡的项目排在前面", t15)
 
-    # 清理
-    for p in made:
-        try:
-            p.unlink()
-        except OSError:
-            pass
-
     print()
     print("结果:", "全部通过" if failed == 0 else f"{failed} 项失败")
     return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with scratch:
+        store = Store()
+        with closing(store._conn):
+            sys.exit(main(store))

@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -322,6 +323,9 @@ class Store:
         session_id: str | None = None,
         source: str = "manual",
         meta: dict[str, Any] | None = None,
+        *,
+        expected_revision: str | None = None,
+        publication: dict[str, str] | None = None,
     ) -> int:
         """写入项目交接卡：同项目旧的 active handoff 自动失效，并同步落一份 markdown。
 
@@ -339,12 +343,10 @@ class Store:
                 (mid, now_iso(), project, mid),
             )
             self._conn.commit()
-            row = self._conn.execute(
-                "SELECT created_at FROM memories WHERE id=?", (mid,)
-            ).fetchone()
-        # 数据库是真相源，md 只是给人看/给 git 管的导出物；写失败不影响入库
+        # 文件承载已发布交接。SQLite 另外保留结构化状态与历史。
         md_content = content
-        if str(source).startswith("checkpoint"):
+        from_checkpoint = source.startswith("checkpoint")
+        if from_checkpoint:
             # 基线只在 checkpoint 里，卡正文里没有；导出的 md 要让人看到它
             try:
                 cp = self.get_checkpoint(project)
@@ -353,12 +355,13 @@ class Store:
                     md_content = f"## 基线（稳定）\n{base}\n\n---\n\n{content}"
             except Exception:  # noqa: BLE001
                 pass
-        try:
-            projects_mod.write_handoff_md(
-                project, md_content, row["created_at"] if row else now_iso()
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        status, detail = projects_mod.write_handoff_md(
+            project, md_content, now_iso(),
+            expected_revision=expected_revision,
+            file_only=expected_revision is not None and not from_checkpoint, checkpoint=from_checkpoint,
+        )
+        if publication is not None:
+            publication.update(status=status, detail=detail)
         return mid
 
     # ------------------------------------------------------------- checkpoint
@@ -380,6 +383,10 @@ class Store:
         source: str = "manual",
         render_handoff: bool = True,
         reembed: bool = True,
+        *,
+        expected_revision: str | None = None,
+        publication: dict[str, str] | None = None,
+        reset_fields: bool = False,
     ) -> tuple[int, bool, str]:
         """写入/合并结构化状态。
 
@@ -394,7 +401,7 @@ class Store:
         """
         project = self.normalize_project(project)
         prev = self.get_checkpoint(project)
-        meta: dict[str, Any] = dict(prev.meta) if prev else {}
+        meta: dict[str, Any] = dict(prev.meta) if prev and not reset_fields else {}
         for key in ("baseline", "goal"):
             if key in patch and patch[key] is not None:
                 meta[key] = str(patch[key]).strip()
@@ -466,6 +473,7 @@ class Store:
             self.put_handoff(
                 project, card_text, session_id=session_id,
                 source=f"checkpoint#{mid}", meta={"checkpoint_id": mid},
+                expected_revision=expected_revision, publication=publication,
             )
         return mid, created, card_text
 
@@ -548,14 +556,21 @@ class Store:
             self._conn.commit()
             return int(cur.rowcount or 0)
 
-    def promote_draft(self, project: str, session_id: str | None = None) -> tuple[int, bool, str] | None:
+    def promote_draft(
+        self, project: str, session_id: str | None = None, *,
+        expected_revision: str | None = None, publication: dict[str, str] | None = None,
+        reset_fields: bool = False,
+    ) -> tuple[int, bool, str] | None:
         """把草稿并入生效状态（草稿字段优先），然后作废草稿。"""
         project = self.normalize_project(project)
         draft = self.get_draft(project)
         if not draft:
             return None
         patch = {k: v for k, v in draft.meta.items() if k not in ("draft", "updated_at")}
-        result = self.checkpoint_put(project, patch, session_id=session_id, source="draft-promote")
+        result = self.checkpoint_put(
+            project, patch, session_id=session_id, source="draft-promote",
+            expected_revision=expected_revision, publication=publication, reset_fields=reset_fields,
+        )
         self.drop_draft(project)
         return result
 
@@ -1048,14 +1063,15 @@ class Store:
         project = self.normalize_project(project)
         cp = self.get_checkpoint(project)
         h = self.get_handoff(project)
+        published, revision = self.published_handoff(project)
         # 闸门在注入层，不在文本层：project 键不可信时，facts 段根本不进上下文。
         # 写一句「别信这些 facts」是没用的——模型没有执行者，而注入是自动的。
         authority = self.project_authority()
         facts = self.facts_for_pack(project, fact_limit) if authority else []
         pack = card_mod.build_pack(
             project,
-            card=h.content if h else None,
-            checkpoint=cp.meta if cp else None,
+            card=published if published is not None else h.content if h else None,
+            checkpoint=cp.meta if cp and published is None else None,
             facts=[m.as_dict() for m in facts],
             budget_tokens=budget_tokens,
             with_meta=with_meta,
@@ -1063,7 +1079,8 @@ class Store:
         sess = self.latest_session(project)
         pack["project"] = project
         pack["projectAuthority"] = authority
-        pack["hasHandoff"] = bool(h)
+        pack["hasHandoff"] = published is not None or bool(h)
+        pack["handoffRevision"] = revision
         pack["checkpoint"] = bool(cp)
         pack["factCount"] = len(facts)
         pack["resume"] = self._resume_hint(project, sess)
@@ -1074,6 +1091,31 @@ class Store:
             "preview": (draft.content or "").splitlines()[0][:80] if draft.content else "",
         }
         return pack
+
+    def published_handoff(self, project: str) -> tuple[str | None, str | None]:
+        project = self.normalize_project(project)
+        directory = projects_mod.project_dir(project)
+        if directory is None:
+            return None, None
+        return projects_mod.read_handoff_md(directory / "HANDOFF.md")
+
+    @contextmanager
+    def handoff_update(self, project: str, expected_revision: str | None):
+        """Validate a shared write before changing SQLite and serialize cooperating writers."""
+        project = self.normalize_project(project)
+        directory = projects_mod.project_dir(project)
+        path = projects_mod.handoff_path(project)
+        with projects_mod.handoff_lock(path):
+            if directory is None:
+                yield None, False
+                return
+            text, revision = projects_mod.read_handoff_md(path)
+            status = projects_mod.handoff_write_status(
+                text, revision, expected_revision, require_revision=True,
+            )
+            if status == "conflict":
+                raise projects_mod.HandoffConflict("交接版本已变更或缺失。请先读取当前 HANDOFF.md，再提交 expected_revision。")
+            yield revision, projects_mod.is_file_only_handoff(text)
 
     def _resume_hint(self, project: str, sess: dict[str, Any] | None) -> dict[str, Any]:
         """「能恢复就别重开」：恢复会话能拿到完整现场 + 完整前缀缓存。

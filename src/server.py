@@ -20,11 +20,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import paths
+import projects as projects_mod
 from store import DB_PATH, Store
 
-SERVER_NAME = "dsh-rag"
-SERVER_VERSION = "0.7.0"
+SERVER_NAME = "workspace-memory"
+SERVER_VERSION = "0.8.1"
 DEFAULT_PROTOCOL = "2025-06-18"
+HANDOFF_REVISION_SCHEMA = {
+    "type": "string",
+    "description": "已有托管看板时必填，使用刚读到的 expected_revision",
+}
 
 
 def _code_rev() -> str:
@@ -201,6 +207,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project": {"type": "string", "description": "项目名"},
+                "expected_revision": HANDOFF_REVISION_SCHEMA,
                 "content": {
                     "type": "string",
                     "description": "交接卡正文，建议含：当前进展 / 关键决策 / 下一步 / 已知问题",
@@ -326,6 +333,12 @@ def tool_handoff_get(args: dict[str, Any]) -> dict[str, Any]:
     if not project:
         projects = [p["project"] for p in store.projects()]  # type: ignore[union-attr]
         return _err(f"缺少 project。已有项目：{', '.join(projects) or '（空）'}")
+    published, revision = store.published_handoff(project)  # type: ignore[union-attr]
+    if published is not None:
+        return {
+            **_ok(f"{published}\n\n交接版本（expected_revision）: {revision}"),
+            "structuredContent": {"markdown": published, "revision": revision},
+        }
     m = store.get_handoff(project)  # type: ignore[union-attr]
     if not m:
         return _ok(f"项目「{project}」还没有交接卡。")
@@ -337,12 +350,32 @@ def tool_handoff_get(args: dict[str, Any]) -> dict[str, Any]:
     return _ok(f"## 项目交接卡：{project}\n\n{m.content}{tail}")
 
 
+def _publish_result(message: str, publication: dict[str, str]) -> dict[str, Any]:
+    status = publication["status"]
+    detail = publication["detail"]
+    summary = {
+        "synced": "看板已同步",
+        "manual": "看板由人工维护，文件同步已跳过",
+        "conflict": "看板版本已变更，请重新读取后再提交",
+        "failed": "看板同步失败",
+    }[status]
+    result = _err if status in ("failed", "conflict") else _ok
+    return {
+        **result(f"{message}\n{summary}。{detail}"),
+        "structuredContent": {"publication": publication},
+    }
+
+
 def tool_handoff_put(args: dict[str, Any]) -> dict[str, Any]:
     project = (args.get("project") or "").strip()
     content = (args.get("content") or "").strip()
     if not project or not content:
         return _err("project 与 content 都不能为空")
-    mid = store.put_handoff(project, content, args.get("session_id"))  # type: ignore[union-attr]
+    publication: dict[str, str] = {}
+    with store.handoff_update(project, args.get("expected_revision")) as (revision, _):  # type: ignore[union-attr]
+        mid = store.put_handoff(  # type: ignore[union-attr]
+            project, content, args.get("session_id"), expected_revision=revision, publication=publication,
+        )
     try:
         import embed as embed_mod
 
@@ -351,7 +384,7 @@ def tool_handoff_put(args: dict[str, Any]) -> dict[str, Any]:
             store.add_vector(mid, vecs[0], embed_mod.MODEL_NAME)  # type: ignore[union-attr]
     except Exception:  # noqa: BLE001
         pass
-    return _ok(f"项目「{project}」交接卡已更新（id={mid}）。")
+    return _publish_result(f"项目「{project}」交接记录已更新并入库（id={mid}）。", publication)
 
 
 def tool_memory_recent(args: dict[str, Any]) -> dict[str, Any]:
@@ -445,6 +478,7 @@ TOOLS.extend([
             "type": "object",
             "properties": {
                 "project": {"type": "string", "description": "项目名"},
+                "expected_revision": HANDOFF_REVISION_SCHEMA,
                 "baseline": {"type": "string", "description": "项目基线（稳定，少改）"},
                 "goal": {"type": "string", "description": "当前目标"},
                 "done": {"type": "array", "items": {"type": "string"}, "description": "已完成"},
@@ -522,7 +556,10 @@ TOOLS.extend([
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"project": {"type": "string"}},
+            "properties": {
+                "project": {"type": "string"},
+                "expected_revision": HANDOFF_REVISION_SCHEMA,
+            },
             "required": ["project"],
         },
     },
@@ -556,6 +593,8 @@ def tool_handoff_pack(args: dict[str, Any]) -> dict[str, Any]:
                     "要查请直接读仓库根的 HANDOFF.md）")
     if pack.get("resume", {}).get("advice"):
         tail.append(f"（续接建议：{pack['resume']['advice']}）")
+    if pack.get("handoffRevision"):
+        tail.append(f"交接版本（expected_revision）: {pack['handoffRevision']}")
     if not pack["hasHandoff"] and not pack["checkpoint"]:
         tail.append("（这个项目还没有交接卡；先干活，收尾时用 checkpoint_put 写一份）")
     body = pack["text"] + "\n".join(tail)
@@ -579,13 +618,15 @@ def tool_checkpoint_put(args: dict[str, Any]) -> dict[str, Any]:
     if not patch:
         return _err("至少要给一个字段（baseline/goal/done/doing/next/open_questions/files）")
 
-    mid, created, card_text = store.checkpoint_put(  # type: ignore[union-attr]
-        project, patch, session_id=args.get("session_id")
-    )
-    # 向量由 store.checkpoint_put 内部重算（reembed=True），这里不再重复调一次
-    return _ok(
+    publication: dict[str, str] = {}
+    with store.handoff_update(project, args.get("expected_revision")) as (revision, file_only):  # type: ignore[union-attr]
+        mid, created, card_text = store.checkpoint_put(  # type: ignore[union-attr]
+            project, patch, session_id=args.get("session_id"), expected_revision=revision,
+            publication=publication, reset_fields=file_only,
+        )
+    return _publish_result(
         f"项目「{project}」状态已{'新建' if created else '更新'}（checkpoint id={mid}），"
-        f"交接卡已重渲染（{len(card_text)} 字）。"
+        f"交接卡已重渲染（{len(card_text)} 字）。", publication,
     )
 
 
@@ -678,12 +719,16 @@ def tool_checkpoint_promote(args: dict[str, Any]) -> dict[str, Any]:
     draft = store.get_draft(project)  # type: ignore[union-attr]
     if not draft:
         return _ok(f"项目「{project}」没有待确认的草稿。")
-    res = store.promote_draft(project)  # type: ignore[union-attr]
+    publication: dict[str, str] = {}
+    with store.handoff_update(project, args.get("expected_revision")) as (revision, file_only):  # type: ignore[union-attr]
+        res = store.promote_draft(  # type: ignore[union-attr]
+            project, expected_revision=revision, publication=publication, reset_fields=file_only,
+        )
     if not res:
         return _err("采纳失败：草稿已不存在")
     mid, created, card = res
     # 向量由 store.promote_draft → checkpoint_put 内部重算，这里不再重复
-    return _ok(f"已采纳草稿 #{draft.id}，生成 checkpoint #{mid}，交接卡已重渲染。")
+    return _publish_result(f"已采纳草稿 #{draft.id}，生成 checkpoint #{mid}，交接卡已重渲染。", publication)
 
 
 def tool_pages_search(args: dict[str, Any]) -> dict[str, Any]:
@@ -769,11 +814,11 @@ def dispatch(req: dict[str, Any]) -> dict[str, Any] | None:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 "instructions": (
-                    "项目记忆库。新会话开场先用 handoff_pack 取上下文包（按稳定前缀排好，"
-                    "能跨会话复用缓存）；需要更多细节用 recall；确认结论用 remember；"
-                    "收尾用 checkpoint_put 写结构化状态（会自动重渲染交接卡）。"
-                    "归档会自动生成状态草稿：checkpoint_get 能看到，checkpoint_promote 采纳。"
-                    "缓存用 cache_stats 看，健康度用 doctor 看，旧信息该收的用 cleanup 看计划。"
+                    "跨平台工作区记忆与交接服务。开场先调 handoff_pack(project) 或 handoff_get(project) "
+                    "读取当前项目状态；需要历史决策或背景时调 recall(query, project)；"
+                    "有值得长期保留的决策/约束时调 remember；"
+                    "交付收尾时调 checkpoint_put 写入已确认状态。已有看板时，请提交最近读取的 expected_revision，"
+                    "并检查文件同步结果。"
                 ),
             },
         }
@@ -796,6 +841,8 @@ def dispatch(req: dict[str, Any]) -> dict[str, Any] | None:
                     "error": {"code": -32601, "message": f"未知工具: {name}"}}
         try:
             result = handler(args)
+        except projects_mod.HandoffConflict as exc:
+            result = {**_err(str(exc)), "structuredContent": {"publication": {"status": "conflict"}}}
         except Exception as exc:  # noqa: BLE001
             log(traceback.format_exc())
             result = _err(f"工具执行失败: {type(exc).__name__}: {exc}")
@@ -838,6 +885,15 @@ def serve_http(host: str, port: int) -> None:
             self.end_headers()
             self.wfile.write(body)
 
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+            self.end_headers()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            # Streamable HTTP MCP 客户端关闭会话时可能发 DELETE /mcp
+            self._json(200, {"ok": True})
+
         def do_GET(self) -> None:  # noqa: N802
             if self.path.rstrip("/") == "/healthz":
                 self._json(200, {
@@ -846,6 +902,12 @@ def serve_http(host: str, port: int) -> None:
                     "version": SERVER_VERSION,
                     "db": str(DB_PATH),
                 })
+                return
+            if self.path.rstrip("/") == "/mcp":
+                self.send_response(405)
+                self.send_header("Allow", "POST, DELETE, OPTIONS")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             self._json(404, {"ok": False, "error": "not found"})
 
@@ -875,17 +937,25 @@ def serve_http(host: str, port: int) -> None:
             try:
                 if isinstance(req, list):
                     out = [r for r in (dispatch(x) for x in req) if r is not None]
-                    self._json(200, out)
+                    if out:
+                        self._json(200, out)
+                    else:
+                        self._accepted()
                 else:
                     resp = dispatch(req)
                     if resp is None:
-                        self._json(202, {"ok": True})
+                        self._accepted()
                     else:
                         self._json(200, resp)
             except Exception as exc:  # noqa: BLE001
                 log(traceback.format_exc())
                 self._json(500, {"jsonrpc": "2.0", "id": None,
                                  "error": {"code": -32603, "message": str(exc)}})
+
+        def _accepted(self) -> None:
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
     srv = ThreadingHTTPServer((host, port), Handler)
     log(f"http ready on http://{host}:{port}/mcp")
@@ -906,7 +976,7 @@ def _startup_archive() -> None:
         try:
             import archive
 
-            state = Path(__file__).resolve().parent.parent / "data" / "watch-state.json"
+            state = paths.WATCH_STATE
             cutoff = None
             if state.is_file():
                 try:
@@ -959,7 +1029,8 @@ def main() -> None:
         raise
     log(f"ready, db={DB_PATH}")
     _warn_missing_vectors()
-    if (os.environ.get("DSH_RAG_STARTUP_ARCHIVE") or "1") != "0":
+    # 默认关闭 DSH 启动自动归档（平台无关模式）；仅在显式设 DSH_RAG_STARTUP_ARCHIVE=1 时开启
+    if (os.environ.get("DSH_RAG_STARTUP_ARCHIVE") or "0") == "1":
         _startup_archive()
 
     addr = _http_addr(sys.argv[1:])

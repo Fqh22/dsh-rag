@@ -18,10 +18,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import projects as projects_mod  # noqa: E402
 from store import DB_PATH, Store  # noqa: E402
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -31,6 +33,28 @@ if hasattr(sys.stdout, "reconfigure"):
 def emit(obj) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False))
     sys.stdout.flush()
+
+
+def publish_handoff(
+    project: str, source: Path, expected_revision: str | None,
+) -> tuple[str, str]:
+    """Publish a reviewed summary without opening the memory database."""
+    directory = projects_mod.project_dir(project)
+    if directory is None:
+        raise ValueError("Select a real project directory directly inside DSH_RAG_PROJECTS_ROOT")
+
+    target = directory / "HANDOFF.md"
+    if source.resolve() == target:
+        raise ValueError("Use a separate reviewed summary as input")
+
+    summary = source.read_text(encoding="utf-8-sig").strip()
+    if not summary:
+        raise ValueError("The reviewed summary is empty")
+
+    updated = datetime.now().astimezone().isoformat(timespec="seconds")
+    return projects_mod.write_handoff_md(
+        project, summary, updated, expected_revision=expected_revision, file_only=True, require_revision=True,
+    )
 
 
 def main() -> int:
@@ -62,6 +86,12 @@ def main() -> int:
     p_p = sub.add_parser("handoff_put")
     p_p.add_argument("--project", required=True)
     p_p.add_argument("--content", required=True)
+    p_p.add_argument("--expected-revision")
+
+    p_publish = sub.add_parser("handoff_publish", help="发布经确认的跨平台交接摘要")
+    p_publish.add_argument("--project", required=True)
+    p_publish.add_argument("--file", type=Path, required=True, help="经确认的 UTF-8 Markdown 摘要")
+    p_publish.add_argument("--expected-revision", help="已有看板时，提供当前文件的 SHA-256")
 
     p_u = sub.add_parser("update")
     p_u.add_argument("--id", type=int, required=True)
@@ -94,6 +124,7 @@ def main() -> int:
     p_cp.add_argument("--project", required=True)
     p_cp.add_argument("--json", default=None, help="要写入的字段（JSON），省略则只读")
     p_cp.add_argument("--session-id", default=None)
+    p_cp.add_argument("--expected-revision")
 
     p_ca = sub.add_parser("cache")
     p_ca.add_argument("--project", default=None)
@@ -145,6 +176,17 @@ def main() -> int:
     p_ing.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()
+    if args.cmd == "handoff_publish":
+        try:
+            status, detail = publish_handoff(args.project, args.file, args.expected_revision)
+        except (OSError, ValueError) as exc:
+            emit({"ok": False, "error": str(exc)})
+            return 1
+        if status != "synced":
+            emit({"ok": False, "error": f"{status}: {detail}", "publication": {"status": status, "detail": detail}})
+            return 1
+        emit({"ok": True, "project": args.project, "md": detail})
+        return 0
     s = Store()
 
     if args.cmd == "state":
@@ -188,15 +230,22 @@ def main() -> int:
 
     elif args.cmd == "handoff":
         norm = s.normalize_project(args.project)
-        m = s.get_handoff(norm)
+        markdown, revision = s.published_handoff(norm)
+        m = s.get_handoff(norm) if markdown is None else None
+        path = s.handoff_md_path(norm)
+        handoff = None
+        if markdown is not None:
+            handoff = {"content": markdown, "source": "file"}
+            if path and Path(path).is_file():
+                handoff["updated_at"] = datetime.fromtimestamp(Path(path).stat().st_mtime).astimezone().isoformat()
+        elif m is not None:
+            handoff = {"id": m.id, "content": m.content, "updated_at": m.created_at, "status": m.status}
         emit({
             "ok": True,
             "project": norm,
-            "mdPath": s.handoff_md_path(norm),
-            "handoff": None if not m else {
-                "id": m.id, "content": m.content,
-                "updated_at": m.created_at, "status": m.status,
-            },
+            "mdPath": path,
+            "revision": revision,
+            "handoff": handoff,
         })
 
     elif args.cmd == "recent":
@@ -220,9 +269,22 @@ def main() -> int:
         emit({"ok": True, "id": mid, "created": created})
 
     elif args.cmd == "handoff_put":
-        mid = s.put_handoff(args.project, args.content)
+        publication: dict[str, str] = {}
+        try:
+            with s.handoff_update(args.project, args.expected_revision) as (revision, _):
+                mid = s.put_handoff(args.project, args.content, expected_revision=revision, publication=publication)
+        except (OSError, ValueError) as exc:
+            emit({"ok": False, "error": str(exc)})
+            return 1
         norm = s.normalize_project(args.project)
-        emit({"ok": True, "id": mid, "project": norm, "md": s.handoff_md_path(norm)})
+        synced = publication["status"] == "synced"
+        result = {"ok": synced, "id": mid, "project": norm, "publication": publication}
+        if synced:
+            result["md"] = publication["detail"]
+        else:
+            result["error"] = f"已入库，文件发布状态为 {publication['status']}：{publication['detail']}"
+        emit(result)
+        return 0 if synced else 1
 
     elif args.cmd == "get":
         m = s.get_memory(args.id)
@@ -259,10 +321,19 @@ def main() -> int:
             except ValueError as exc:
                 emit({"ok": False, "error": f"--json 不是合法 JSON: {exc}"})
                 return 1
-            mid, created, card = s.checkpoint_put(
-                args.project, patch, session_id=args.session_id
-            )
-            emit({"ok": True, "id": mid, "created": created, "card": card})
+            publication: dict[str, str] = {}
+            try:
+                with s.handoff_update(args.project, args.expected_revision) as (revision, file_only):
+                    mid, created, card = s.checkpoint_put(
+                        args.project, patch, session_id=args.session_id, expected_revision=revision,
+                        publication=publication, reset_fields=file_only,
+                    )
+            except (OSError, ValueError) as exc:
+                emit({"ok": False, "error": str(exc)})
+                return 1
+            synced = publication["status"] == "synced"
+            emit({"ok": synced, "id": mid, "created": created, "card": card, "publication": publication})
+            return 0 if synced else 1
 
     elif args.cmd == "cache":
         import insight
