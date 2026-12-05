@@ -1,58 +1,54 @@
 # 工具与页面层
 
-
 ## MCP 工具
 
-| 工具 | 用途 |
-|---|---|
-| `handoff_pack(project, budget_tokens?, with_meta?)` | **新会话开场首选**：稳定分层上下文包 + 续接建议 |
-| `handoff_get(project)` | 只读交接卡正文（旧习惯，仍可用） |
-| `checkpoint_put(project, baseline?, goal?, done?, doing?, next?, files?, open_questions?)` | 写结构化状态，自动重渲染交接卡 |
-| `checkpoint_get(project)` | 读结构化字段（含归档生成的**待确认草稿**） |
-| `checkpoint_promote(project)` | 把草稿并入生效状态 |
-| `recall(query, project?, limit?, kinds?)` | 混合检索（关键词 + 向量，RRF 融合），带**类型重排** |
-| `remember(project, kind, title, content)` | 写入一条记忆，内容重复自动去重 |
-| `memory_update(id, title?, content?)` | **改**一条已有记忆（纠错，不留矛盾记录） |
-| `memory_recent(project?, limit?)` | 看最近写入 |
-| `memory_stats()` | 统计、结构版本、向量后端 |
-| `cache_stats(project?, limit?)` | 缓存命中率、压缩代价、接力度量 |
-| `doctor()` | 体检：版本、索引一致性、会话格式、孤儿、草稿积压 |
-| `cleanup(apply?)` | 低价值信息的清理计划（默认只出计划，执行是软归档） |
-| `archive_sessions(project?, limit?)` | 手动触发会话归档 |
-| `pages_index(project?, limit?)` | 长文档目录：标题 + 摘要 + 是否过期 |
-| `pages_search(query, project?, limit?)` | 长文档段落级检索（记忆查不到细节时用） |
+| 操作 | 工具 | 用途 |
+| --- | --- | --- |
+| 会话开场 | `handoff_pack(project, budget_tokens?, with_meta?)` | 读取分层上下文包、看板版本和续接建议 |
+| 查看正文 | `handoff_get(project)` | 优先读取项目根的 `HANDOFF.md`，缺失时查看 SQLite 中的旧交接 |
+| 查看结构化状态 | `checkpoint_get(project)` | 查看 SQLite 中的状态字段和归档草稿 |
+| 更新状态 | `checkpoint_put(project, expected_revision?, baseline?, goal?, done?, doing?, next?, files?, open_questions?, session_id?)` | 提交确认过的字段并发布看板 |
+| 更新正文 | `handoff_put(project, content, expected_revision?, session_id?)` | 保存 Markdown 交接正文并发布看板 |
+| 采纳草稿 | `checkpoint_promote(project, expected_revision?)` | 将归档草稿合并到结构化状态 |
+| 检索 | `recall(query, project?, limit?, kinds?)` | 关键词和可用向量合并排序。会话归属未经核验时，省略项目过滤 |
+| 维护记忆 | `remember`、`memory_update`、`memory_recent`、`memory_stats` | 追加、编辑、查看与统计记忆。编辑会更新全文索引并重新尝试向量化 |
+| 检查与归档 | `doctor`、`cache_stats`、`cleanup`、`archive_sessions` | 检查运行状态、缓存指标，计划清理或手动扫描会话 |
+| 长文档 | `pages_index`、`pages_search` | 按项目列出页面摘要或检索段落 |
 
-`kind` 约定：`baseline` / `checkpoint` / `handoff` / `decision` / `fact` / `todo` / `pitfall` / `session` / `note`。
+工具参数以 MCP 客户端返回的 `tools/list` 为准。DSH 安装器将服务名配置为 `rag`，因此会显示为 `mcp__rag__handoff_pack` 等名称。
 
-> `memory_update` 会同时重算 FTS 索引和向量。只改其中一样的话，会出现
-> 「改完关键词搜不到」或「改了还按旧内容语义召回」——这两个坑都踩过。
+### 看板版本与发布结果
 
-## 页面层：长文档（v6 增量）
+现有托管看板的版本是文件字节的 SHA-256。在 `handoff_get` 的结构化结果里读取 `revision`，或在 `handoff_pack` 的文本末尾读取 `expected_revision`。将该版本传给下一次写入。项目目录存在但看板缺失时，开场包可返回 `missing`，表示首次发布的前置条件。
 
-`memories` 的粒度是「一条事实」。长文档（设计稿、运维手册、变更记录）塞进去
-只有两个结果：整篇太贵，切碎丢上下文。所以单独一层：
+| `publication.status` | 处理方式 |
+| --- | --- |
+| `synced` | 看板写入成功 |
+| `manual` | 状态已入库，原有手工看板由其作者维护 |
+| `conflict` | 重新读取看板，合并双方确认的内容后带新版本重试 |
+| `failed` | 检查返回的路径或错误。SQLite 更新和文件发布各有结果，重试前先读两处 |
 
+没有项目目录时，MCP 读取 SQLite，写入可导出到 `DSH_RAG_HANDOFFS_ROOT`。该导出目录用于保存可读副本。需要跨客户端共享正式看板时，应将项目放在已配置的项目根下。
+
+### 离线发布
+
+MCP 不可用时，可以直接发布已审阅的 UTF-8 Markdown。已有托管文件必须带当前 SHA-256。
+
+```powershell
+$revision = (Get-FileHash -Algorithm SHA256 -LiteralPath ../my-project/HANDOFF.md).Hash.ToLowerInvariant()
+python src/cli.py handoff_publish --project my-project --file summary.md --expected-revision $revision
 ```
-pages    标题 + 摘要 + 保质期  →  当目录注入，几十篇也只要几百 token
-chunks   400 字一块 + 向量      →  要细节时按段检索
-```
 
-**和 memories 的关系**：读写都不碰 memories，纯增量。建表在 `Store` 初始化时自动做。
+首次创建时可以省略 `--expected-revision`，或传 `missing`。离线发布只写文件，新会话可以通过 MCP 读取该文件。之后首次恢复结构化写入时，应重新提交要保留的字段，避免把离线发布前的 SQLite 状态带回。
+
+## 页面层
+
+较长的设计稿、运维手册可按文档单独索引。页面存标题、摘要和时效，切块存可检索段落。索引周期与交接卡独立。
 
 ```bash
-# 灌一个目录（增量：sha 没变就跳过）
-python src/cli.py pages --project qq-cloud-bot --dir path/to/docs
-python src/cli.py pages --project qq-cloud-bot --dir path/to/docs --reindex   # 强制重算
-
-# 看目录
-python src/cli.py pages --project qq-cloud-bot --limit 20
-
-# 段落检索（向量优先，没向量退回关键词）
-python src/cli.py pages --project qq-cloud-bot --query "部署前要跑什么验证"
+python src/cli.py pages --project my-project --dir path/to/docs
+python src/cli.py pages --project my-project --limit 20
+python src/cli.py pages --project my-project --query "部署前要验证什么"
 ```
 
-**时效**：`stale_days` 按内容判（价格 14 天 / 版本·迁移 30 天 / 政策 180 天 / 其余 180 天），
-过期的在目录里带「可能过时」标记，检索结果也带 `stale: true`。
-
-**摘要怎么来**：规则取引言区（第一个二级标题之前），允许引用块，跳过表格和列表。
-试过直接取第一段——拿到全是表格头，当目录没法看。
+默认按内容哈希跳过未修改文件。用 `--reindex` 强制重算。搜索结果中的 `stale` 表明已超过页面的时效阈值。变更记录若要作为记忆导入，可先运行 `python src/cli.py ingest --project my-project --dry-run`，审阅结果后去掉 `--dry-run`。

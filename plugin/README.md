@@ -1,50 +1,27 @@
 # dsh-rag-panel
 
-DSH 面板插件：浏览 / 检索 / 编辑 [dsh-rag](https://github.com/Fqh22/dsh-rag) 的项目记忆库，
-并在会话第一句后注入一条「去读 handoff_pack」的指针。
+DeepSeek Harness 面板插件，用于查看交接卡、浏览和检索项目记忆、编辑记忆条目。可在新会话收到第一条用户消息后提示读取 `handoff_pack`。
 
-**这个包只是面板和自动注入。真正的记忆库（MCP server + SQLite）在 Python 侧**，
-必须另外 clone 主仓库并装依赖 —— 见 [主仓库 README](https://github.com/Fqh22/dsh-rag#readme) 的「接入 DSH」。
+## 安装
 
-## 完整安装（推荐）
+先准备 Python 后端，再运行 [dsh-rag 安装脚本](https://github.com/Fqh22/dsh-rag/blob/main/docs/install.md)。默认将 MCP 和面板装入同一个 DSH profile。安装完成后重启 DSH，从右下角打开面板。
 
-这个包只是面板，记忆库本体在同仓库的 Python 侧。最短路径是**先 clone 主仓库，跑它的安装脚本**：
+已配置 Python 后端时，可以在目标 DSH profile 目录直接安装 npm 包。
 
-```powershell
-git clone https://github.com/Fqh22/dsh-rag.git dsh-rag
-cd dsh-rag
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1
-```
-
-脚本会把 MCP 配置和本插件一起装好（默认用本地链接，改 `client.js` 刷新即生效），
-改动前自动备份，`-DryRun` 可先看计划。
-
-## 只装面板（MCP 已经配好）
-
-```powershell
-# 在 DSH 的 profile 目录执行（如 %USERPROFILE%\.dsh\profiles\desktop）
+```text
 pnpm add dsh-rag-panel
 ```
 
-然后把 `dsh-rag-panel` 加进该 profile `package.json` 的 `dsh.profile.bundles`，重启 DSH。
-如果面板报「找不到 dsh-rag 仓库」，说明插件没找到 Python 侧——按下一节设 `DSH_RAG_ROOT`。
+在 profile 的 `package.json` 将 `dsh-rag-panel` 加入 `dsh.profile.bundles`，再重启 DSH。
 
-插件需要知道 Python 仓库在哪，按顺序找：
+## 配置与排查
 
-1. 环境变量 `DSH_RAG_ROOT`（指向 clone 的 dsh-rag 目录，里面应有 `src/cli.py`）
-2. 插件上一级目录（本地 clone 时自然成立）
-3. `~/Documents/Projects/dsh-rag`、`~/dsh-rag`
+| 设置 | 作用 |
+| --- | --- |
+| `DSH_RAG_ROOT` | 指向 dsh-rag 仓库根目录，内含 `src/cli.py`。未设置时依次探测插件上级目录、`~/Documents/Projects/dsh-rag`、`~/dsh-rag`。 |
+| `DSH_RAG_PYTHON` | 显式指定 Python。默认优先使用仓库的 `.venv`，再查找 PATH 上的解释器。 |
+| `DSH_RAG_AUTO_INJECT=off` | 关闭开场提示，面板仍可浏览、检索和编辑。 |
 
-都找不到时，面板接口会返回一条明确的错误提示，而不是静默空白。
+面板由 DSH 宿主启动 CLI。自定义数据库或项目根时，让宿主进程和 MCP 子进程使用一致的路径配置。开场提示依赖 DSH 的会话事件接口，升级 DSH 后可通过工具列表和注入日志分别检查 MCP 与提示链路。
 
-Python 解释器同理：`DSH_RAG_PYTHON` → 项目 `.venv`（Windows/POSIX 两种布局）→ PATH 里的 `python`。
-
-## 关闭自动注入
-
-设 `DSH_RAG_AUTO_INJECT=off`。面板本身仍然可用。
-
-## License
-
-MIT
+许可证为 MIT。

@@ -1,33 +1,27 @@
 # 开发、测试与贡献
 
+按 [安装指南](install.md) 创建 Python 3.10+ 虚拟环境并安装依赖。执行自测时，在仓库根使用该环境的 `python`。面板检查需要 Node.js，CI 使用 Node.js 20。
 
-## 开发与测试
+## 本地验证
 
-全部自测都用临时库 + 临时目录，不会碰 `data/memory.db`：
+为每套测试选择独立的临时目录，隔离 `DSH_RAG_DATA`、`DSH_RAG_DB`、`DSH_RAG_PROJECTS_ROOT` 和 `DSH_RAG_HANDOFFS_ROOT`。自测可在目标临时目录中继续创建夹具。设置 `DSH_RAG_EMBED=off` 和 `DSH_RAG_STARTUP_ARCHIVE=0`，避免使用云向量和启动归档。Windows 控制台可设置 `PYTHONIOENCODING=utf-8`。
 
-```powershell
-# 单元 / 集成
-.\.venv\Scripts\python.exe scripts\selftest_pack.py
-.\.venv\Scripts\python.exe scripts\selftest_v6.py
-.\.venv\Scripts\python.exe scripts\selftest_store.py
-.\.venv\Scripts\python.exe scripts\selftest_archive.py
-
-# MCP 端到端（起一个 server 子进程，走完整协议）
-.\.venv\Scripts\python.exe scripts\selftest_mcp.py
-
-# 插件静态自测（mock 宿主，不需要开 DSH）
-node scripts\selftest_plugin.mjs
+```bash
+python -B scripts/check_imports.py
+python -B scripts/selftest_projects.py
+python -B scripts/selftest_store.py
+python -B scripts/selftest_pack.py
+python -B scripts/selftest_archive.py
+python -B scripts/selftest_mcp.py
+python -B scripts/selftest_http.py
+node scripts/selftest_plugin.mjs
 ```
 
-自测脚本在 import `store` 之前会设 `DSH_RAG_PROJECTS_ROOT` / `DSH_RAG_HANDOFFS_ROOT` /
-`DSH_RAG_EMBED=off`——只隔离 `DSH_RAG_DB` 是不够的，`put_handoff` 会写磁盘。
+[GitHub Actions 工作流](../.github/workflows/ci.yml) 维护完整检查列表，在 Linux 上使用 Python 3.10 和 3.12，并单独运行面板自测。HTTP 自测使用回环临时端口，涵盖读写版本、并发冲突、手工看板保护和离线发布。
 
-改完 `src/*.py` 之后**必须重启 DSH**：MCP server 是常驻进程，盘上的新代码它不会自己加载。
-CLI 和脚本没有这个限制。
+## 贡献约定
 
-## 贡献
-
-欢迎 issue / PR。有两点约定：
-
-1. **改库只走 `Store`**，不要在别处直接 `conn.execute`（页面层例外，它有独立事务）。
-2. **自测必须临时库**；涉及文件系统副作用的，把三个路径变量都指到临时目录。
+- 保持存储操作经现有仓储或 `Store` 接口完成，页面层沿用自己的事务。
+- 改到 MCP 工具时检查正常入口、约束和错误响应；改到文件写入时验证旧数据、并发和失败后的可读性。
+- 测试结果来自临时环境。验收部署版本时，需要单独确认实际运行的进程及其加载的源码。
+- 提交前检查忽略规则和 diff，运行数据、凭证、会话原文留在本地。
