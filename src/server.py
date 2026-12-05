@@ -470,7 +470,7 @@ TOOLS.extend([
     {
         "name": "checkpoint_put",
         "description": (
-            "写入/合并项目的结构化状态（目标、已完成、进行中、下一步、现场文件、未决问题）。"
+            "写入/合并项目的结构化状态（目标、下一步、验收结果、现场文件和会话事件）。"
             "会自动重渲染交接卡。baseline 字段是**稳定基线**（技术栈/目录/红线），"
             "只在真的变化时才改——它是跨会话复用缓存前缀的地基。"
         ),
@@ -484,6 +484,7 @@ TOOLS.extend([
                 "done": {"type": "array", "items": {"type": "string"}, "description": "已完成"},
                 "doing": {"type": "array", "items": {"type": "string"}, "description": "进行中"},
                 "next": {"type": "array", "items": {"type": "string"}, "description": "下一步"},
+                "validation": {"type": "array", "items": {"type": "string"}, "description": "已执行的检查和结果"},
                 "open_questions": {
                     "type": "array", "items": {"type": "string"}, "description": "未决问题",
                 },
@@ -500,6 +501,15 @@ TOOLS.extend([
                     },
                 },
                 "session_id": {"type": "string"},
+                "source_refs": {
+                    "type": "array",
+                    "description": "从会话原文核对过的事件指针",
+                    "items": {
+                        "type": "object",
+                        "properties": {"session_id": {"type": "string"}, "seq": {"type": "integer", "minimum": 0}},
+                        "required": ["session_id", "seq"],
+                    },
+                },
             },
             "required": ["project"],
         },
@@ -612,11 +622,11 @@ def tool_checkpoint_put(args: dict[str, Any]) -> dict[str, Any]:
     if not project:
         return _err("缺少 project")
     patch: dict[str, Any] = {}
-    for key in ("baseline", "goal", "done", "doing", "next", "open_questions", "files"):
+    for key in ("baseline", "goal", "done", "doing", "next", "open_questions", "files", "validation", "source_refs"):
         if key in args and args[key] is not None:
             patch[key] = args[key]
     if not patch:
-        return _err("至少要给一个字段（baseline/goal/done/doing/next/open_questions/files）")
+        return _err("至少要提交一个结构化状态字段")
 
     publication: dict[str, str] = {}
     with store.handoff_update(project, args.get("expected_revision")) as (revision, file_only):  # type: ignore[union-attr]
@@ -631,6 +641,8 @@ def tool_checkpoint_put(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_checkpoint_get(args: dict[str, Any]) -> dict[str, Any]:
+    from card import source_ref_labels
+
     project = (args.get("project") or "").strip()
     if not project:
         return _err("缺少 project")
@@ -647,15 +659,21 @@ def tool_checkpoint_get(args: dict[str, Any]) -> dict[str, Any]:
             lines += ["", "### baseline（稳定）", str(meta["baseline"])]
         if meta.get("goal"):
             lines += ["", "### goal", str(meta["goal"])]
-        for key in ("done", "doing", "next", "open_questions"):
+        for key in ("done", "doing", "next", "validation", "open_questions"):
             items = meta.get(key) or []
             if items:
                 lines += ["", f"### {key}", "\n".join(f"- {x}" for x in items)]
         files = meta.get("files") or []
         if files:
             lines += ["", "### files"]
-            lines += [f"- {f.get('path')}" + (f" —— {f.get('why')}" if f.get("why") else "")
-                      for f in files if isinstance(f, dict)]
+            for file in files:
+                if isinstance(file, dict) and file.get("path"):
+                    lines.append(f"- {file['path']}" + (f" —— {file['why']}" if file.get("why") else ""))
+                elif isinstance(file, str) and file.strip():
+                    lines.append(f"- {file}")
+        refs = source_ref_labels(meta.get("source_refs") or [])
+        if refs:
+            lines += ["", "### source_refs", *(f"- {ref}" for ref in refs)]
 
     if draft:
         lines += ["", f"## 待确认草稿（id={draft.id}，来自归档，更新于 {draft.updated_at}）"]
@@ -667,6 +685,7 @@ def tool_checkpoint_get(args: dict[str, Any]) -> dict[str, Any]:
         for it in (dm.get("files") or [])[:6]:
             if isinstance(it, dict) and it.get("path"):
                 lines.append(f"- 碰过的文件：{it['path']}")
+        lines += [f"- 来源：{ref}" for ref in source_ref_labels(dm.get("source_refs") or [])]
         lines += ["", "（确认无误就调 checkpoint_promote 采纳；不想要就丢弃）"]
 
     return _ok("\n".join(lines))
@@ -716,19 +735,15 @@ def tool_checkpoint_promote(args: dict[str, Any]) -> dict[str, Any]:
     project = (args.get("project") or "").strip()
     if not project:
         return _err("缺少 project")
-    draft = store.get_draft(project)  # type: ignore[union-attr]
-    if not draft:
-        return _ok(f"项目「{project}」没有待确认的草稿。")
     publication: dict[str, str] = {}
-    with store.handoff_update(project, args.get("expected_revision")) as (revision, file_only):  # type: ignore[union-attr]
-        res = store.promote_draft(  # type: ignore[union-attr]
-            project, expected_revision=revision, publication=publication, reset_fields=file_only,
-        )
-    if not res:
-        return _err("采纳失败：草稿已不存在")
-    mid, created, card = res
-    # 向量由 store.promote_draft → checkpoint_put 内部重算，这里不再重复
-    return _publish_result(f"已采纳草稿 #{draft.id}，生成 checkpoint #{mid}，交接卡已重渲染。", publication)
+    res = store.promote_draft(project, expected_revision=args.get("expected_revision"),  # type: ignore[union-attr]
+                              publication=publication)
+    if res is None:
+        return _ok(f"项目「{project}」没有待确认的草稿。")
+    message = f"草稿内容已写入 checkpoint #{res[0]}。"
+    if publication["status"] in ("failed", "conflict"):
+        message += "草稿仍待确认，可重新读取版本后重试。"
+    return _publish_result(message, publication)
 
 
 def tool_pages_search(args: dict[str, Any]) -> dict[str, Any]:

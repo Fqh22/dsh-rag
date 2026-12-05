@@ -133,9 +133,26 @@ def project_dir(name: str) -> Path | None:
         return None
 
 
+def project_from_cwd(cwd: str | None) -> str | None:
+    """Resolve an existing working directory inside a real project."""
+    if not cwd or not Path(cwd).is_absolute():
+        return None
+    try:
+        root = PROJECTS_ROOT.resolve(strict=True)
+        directory = Path(cwd).resolve(strict=True)
+        parts = directory.relative_to(root).parts
+        if parts and directory.is_dir() and project_dir(parts[0]) is not None:
+            return parts[0]
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None
+
+
 HANDOFF_MARKER = "<!-- dsh-rag: shared-handoff -->"
 FILE_ONLY_MARKER = "<!-- dsh-rag: file-only -->"
 CHECKPOINT_MARKER = "<!-- dsh-rag: checkpoint -->"
+CHECKPOINT_BASELINE_HEADER = "## 基线（稳定）\n"
+CHECKPOINT_CARD_SEPARATOR = "\n\n---\n<!-- dsh-rag: checkpoint card -->\n\n"
 _LEGACY_STORE_NOTE = "> 由本地记忆服务（MCP）自动同步，数据源：`dsh-rag/data/memory.db`"
 MISSING_REVISION = "missing"
 _HELD_HANDOFF_LOCK = local()
@@ -180,6 +197,22 @@ def is_file_only_handoff(text: str | None) -> bool:
         return False
     # Older file-only exports share the same heading but lack SQLite's source note.
     return _LEGACY_STORE_NOTE not in lines[:7]
+
+
+def checkpoint_handoff_parts(text: str) -> tuple[str, str] | None:
+    """Read the baseline and card from a published checkpoint snapshot."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines[:2] != [HANDOFF_MARKER, CHECKPOINT_MARKER] or len(lines) < 7:
+        return None
+    if not lines[4].startswith("更新时间：") or lines[5]:
+        return None
+    body = "\n".join(lines[6:]).strip()
+    if body.startswith(CHECKPOINT_BASELINE_HEADER):
+        separator = CHECKPOINT_CARD_SEPARATOR if CHECKPOINT_CARD_SEPARATOR in body else "\n\n---\n\n"
+        if body.count(separator) == 1:
+            baseline, card = body[len(CHECKPOINT_BASELINE_HEADER):].split(separator)
+            return baseline, card
+    return "", body
 
 
 @contextmanager

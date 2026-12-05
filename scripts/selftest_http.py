@@ -184,6 +184,66 @@ def main() -> int:
             statuses = sorted(result.result()["structuredContent"]["publication"]["status"] for result in updates)
         check("两个客户端提交同一个版本，仅一个成功", statuses == ["conflict", "synced"], str(statuses))
 
+        cli = [str(PY), "-B", str(SRC / "cli.py")]
+
+        def call_cli(*args):
+            p = subprocess.run([*cli, *args], env=env, capture_output=True, encoding="utf-8", timeout=10)
+            return p.returncode, json.loads(p.stdout)
+
+        subprocess.run([str(PY), "-B", "-c", """
+from datetime import datetime, timezone
+import projects
+from store import Store
+
+s = Store()
+s.checkpoint_draft('shared', {'baseline': 'stable rule ' * 250, 'goal': 'confirmed draft', 'next': ['first follow-up'],
+    'validation': ['fixture passed'], 'files': ['legacy-path.md'],
+    'source_refs': [{'session_id': 'source-session', 'seq': 17}]}, session_id='source-session')
+s.put_handoff('工作区', 'workspace-level handoff')
+now = datetime.now(timezone.utc).isoformat()
+s.upsert_session('unverified-session', project='shared', cwd='default-workspace', started_at=now)
+s.upsert_session('verified-session', project='manual', cwd=str(projects.project_dir('manual')), started_at=now)
+s._conn.close()
+"""], cwd=SRC, env=env, check=True, capture_output=True, timeout=10)
+
+        previous = call_tool("handoff_get", project="shared")["structuredContent"]
+        checkpoint_before = call_tool("checkpoint_get", project="shared")["content"]
+        target.write_text(previous["markdown"] + "\n人工补充的新内容\n", encoding="utf-8")
+        current = call_tool("handoff_get", project="shared")["structuredContent"]
+        for stale_revision in ([], ["--expected-revision", previous["revision"]]):
+            code, result = call_cli("draft", "--project", "shared", "--promote", *stale_revision)
+            check("CLI 采纳缺少或使用旧版本时保留看板、状态和草稿", code == 1
+                  and result["publication"]["status"] == "conflict"
+                  and call_tool("handoff_get", project="shared")["structuredContent"] == current
+                  and call_tool("checkpoint_get", project="shared")["content"] == checkpoint_before)
+        code, result = call_cli("draft", "--project", "shared", "--promote", "--expected-revision", current["revision"])
+        check("CLI 带当前版本采纳草稿", code == 0 and result["publication"]["status"] == "synced")
+        card = call_tool("handoff_pack", project="shared")["content"][0]["text"]
+        check("下一会话只读卡片也能得到待办、验收、旧格式路径和事件指针", all(x in card for x in (
+            "first follow-up", "fixture passed", "legacy-path.md", "session_id=source-session", "seq=17")))
+        check("包不建议恢复未核验归属的会话", "unverified-session" not in card)
+
+        stdio_request = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "handoff_pack", "arguments": {"project": "shared", "budget_tokens": 180},
+        }}
+        stdio = subprocess.run([str(PY), "-B", str(SRC / "server.py")], env=env,
+                               input=json.dumps(stdio_request) + "\n", capture_output=True,
+                               encoding="utf-8", timeout=10, check=True)
+        compact = json.loads(stdio.stdout)["result"]["content"][0]["text"]
+        check("独立 stdio 客户端在小预算内接续 HTTP/CLI 的内容", all(x in compact for x in (
+            "confirmed draft", "first follow-up", "fixture passed", "基线 v")), compact)
+
+        child_dir = manual / "src"
+        child_dir.mkdir()
+        _, hit = call_cli("hook", "--cwd", str(child_dir), "--text", "Compare shared before starting")
+        _, fallback = call_cli("hook", "--cwd", "default-workspace", "--text", "Compare shared before starting")
+        check("自动交接以真实项目目录为准", hit["matched"] and hit["project"] == "manual")
+        check("真实目录所属项目仍可推荐恢复会话", "verified-session" in hit["resume"])
+        check("目录无项目映射时使用工作区卡", fallback["matched"] and fallback["project"] == "工作区")
+        _, overview = call_cli("overview")
+        manual_card = next(p for p in overview["projects"] if p["project"] == "manual")
+        check("面板总览可见只有 Markdown 的手工卡", manual_card["handoff"]["preview"] == "# 手工看板")
+
         skipped = call_tool("checkpoint_put", project="manual", goal="只保留在库里的草稿")
         read = call_tool("handoff_get", project="manual")["structuredContent"]
         check("明确回报手工看板跳过，读取仍以文件为准",

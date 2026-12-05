@@ -9,6 +9,7 @@ import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -162,6 +163,27 @@ def main(s: Store) -> int:
         assert first_has, "有交接卡的项目没有排在最前"
 
     check("有卡的项目排在前面", t15)
+
+    def retry_failed_publish():
+        project = "my-api-server"
+        outcome: dict[str, str] = {}
+        s.checkpoint_put(project, {"goal": "previous goal"}, session_id="previous-session")
+        original, revision = s.published_handoff(project)
+        did = s.checkpoint_draft(project, {"goal": "retry goal"}, session_id="draft-session")
+        with patch.object(P, "write_handoff_md", return_value=("failed", "simulated disk error")):
+            s.promote_draft(project, expected_revision=revision, publication=outcome)
+        assert outcome["status"] == "failed"
+        assert s.published_handoff(project) == (original, revision)
+        assert s.get_draft(project).id == did
+        assert "retry goal" not in s.handoff_pack(project)["text"]
+
+        s.promote_draft(project, expected_revision=revision, publication=outcome)
+        assert outcome["status"] == "synced"
+        assert s.get_draft(project) is None
+        assert s.get_checkpoint(project).session_id == "draft-session"
+        assert "retry goal" in s.handoff_pack(project)["text"]
+
+    check("发布失败保留原看板和草稿，当前版本可安全重试", retry_failed_publish)
 
     print()
     print("结果:", "全部通过" if failed == 0 else f"{failed} 项失败")

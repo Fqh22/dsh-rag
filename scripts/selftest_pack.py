@@ -41,7 +41,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def main() -> int:
-    from card import build_pack
+    from card import build_pack, render_card
     from store import Store
 
     s = Store(_ISO / "t.db")
@@ -76,7 +76,22 @@ def main() -> int:
     print("\n== 3 极小预算 ==")
     tiny = build_pack("p", card="卡", checkpoint=cp, facts=facts, budget_tokens=20)
     check("不崩", isinstance(tiny["text"], str) and tiny["text"].startswith("# 项目上下文包"))
-    check("基线永远保留", "基线" in tiny["text"], tiny["text"][:120])
+    check("预算小于固定包头时，只保留包头并回报裁剪", tiny["sections"]["baseline"] == 0
+          and "baseline" in tiny["truncated"], tiny["text"][:120])
+
+    cp = {"baseline": "稳定规则" * 300, "goal": "继续导入", "next": ["补空文件测试"],
+          "validation": ["样例通过"], "done": ["历史说明" * 600]}
+    compact = build_pack("p", card=render_card("p", cp), checkpoint=cp, facts=[], budget_tokens=180)
+    check("长基线和历史不挤掉当前目标、下一步、验收", all(
+        value in compact["text"] for value in ("继续导入", "补空文件测试", "样例通过")), compact["text"])
+    check("紧预算标注基线和卡片裁剪", set(compact["truncated"]) == {"baseline", "card"})
+    cp["goal"] = "持续验证" * 120
+    compact = build_pack("p", card=render_card("p", cp), checkpoint=cp, facts=[], budget_tokens=180)
+    check("过长目标仍保留下一步和验收标题", "补空文件测试" in compact["text"] and "### 验收结果" in compact["text"])
+
+    old_card = "### 当前目标\n继续导入\n\n### 已完成\n" + "历史说明" * 600 + "\n\n### 下一步\n补空文件测试"
+    compact = build_pack("p", card=old_card, checkpoint=cp, facts=[], budget_tokens=180)
+    check("旧看板里位于历史之后的下一步仍保留", "补空文件测试" in compact["text"])
 
     print(f"\n结果: {PASS} 通过, {FAIL} 失败")
     return 0 if FAIL == 0 else 1

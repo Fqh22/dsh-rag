@@ -30,12 +30,17 @@ pack 里不写时间戳/id/score —— 这些字段每次都不同，写进前�
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Iterable
 
 # 粗略换算：中文约 1 token ≈ 1.6 字符；用于预算而不是计费
 CHARS_PER_TOKEN = 1.6
 
 SECTION_ORDER = ("baseline", "facts", "card", "next")
+BASELINE_HEADER = "## 0 · 基线（稳定）\n"
+CARD_HEADER = "## 2 · 当前状态\n"
+CARD_MORE = "\n…（已截断，完整状态用 handoff_get）\n"
+PRIORITY_HEADINGS = ("### 当前目标", "### 下一步", "### 验收结果")
 
 FACTS_HEADER = "## 1 · 长期事实（按时间顺序，不改写）\n"
 # 截断时换一句 header：读者得知道「更早的被省略了」，而不是以为自己看全了
@@ -63,6 +68,12 @@ def _bullets(items: Iterable[Any], prefix: str = "- ") -> str:
     return "\n".join(lines)
 
 
+def source_ref_labels(refs: Iterable[Any]) -> list[str]:
+    return [f"`session_id={ref['session_id']}` · `seq={ref['seq']}`" for ref in refs
+            if isinstance(ref, dict) and isinstance(ref.get("session_id"), str) and ref["session_id"].strip()
+            and type(ref.get("seq")) is int and ref["seq"] >= 0]
+
+
 def render_card(project: str, cp: dict[str, Any]) -> str:
     """checkpoint → 交接卡正文（确定性输出：同样的输入永远同样的字节）。"""
     out: list[str] = []
@@ -70,16 +81,21 @@ def render_card(project: str, cp: dict[str, Any]) -> str:
     if goal:
         out += ["### 当前目标", goal, ""]
 
-    for key, title in (("done", "已完成"), ("doing", "进行中"), ("next", "下一步")):
+    for key, title in (("next", "下一步"), ("validation", "验收结果"), ("done", "已完成"), ("doing", "进行中")):
         items = [str(x) for x in (cp.get(key) or []) if str(x).strip()]
         if items:
             out += [f"### {title}", _bullets(items), ""]
 
-    files = [f for f in (cp.get("files") or []) if isinstance(f, dict) and f.get("path")]
-    if files:
+    files = [f if isinstance(f, dict) else {"path": f} for f in (cp.get("files") or [])]
+    paths = [f for f in files if isinstance(f.get("path"), str) and f["path"].strip()]
+    if paths:
         out += ["### 现场文件"]
-        out += [f"- `{f['path']}`" + (f" —— {f['why']}" if f.get("why") else "") for f in files]
+        out += [f"- `{f['path']}`" + (f" —— {f['why']}" if f.get("why") else "") for f in paths]
         out += [""]
+
+    refs = source_ref_labels(cp.get("source_refs") or [])
+    if refs:
+        out += ["### 会话事件", _bullets(refs), ""]
 
     open_q = [str(x) for x in (cp.get("open_questions") or []) if str(x).strip()]
     if open_q:
@@ -117,6 +133,41 @@ def _shrink_facts(section: str, budget: int) -> str:
     return FACTS_HEADER_TRUNC + "\n\n".join(reversed(kept)) + "\n\n"
 
 
+def _shrink_card(section: str, budget: int) -> str:
+    keep = budget - len(CARD_HEADER) - len(CARD_MORE)
+    if keep <= 0:
+        return ""
+    body = section[len(CARD_HEADER):].rstrip()
+    prioritized: dict[str, str] = {}
+    remainder = []
+    for block in re.split(r"\n\n(?=### )", body):
+        heading, _, text = block.partition("\n")
+        if heading in PRIORITY_HEADINGS and text and heading not in prioritized:
+            prioritized[heading] = text
+        else:
+            remainder.append(block)
+    priority = [(heading, prioritized[heading]) for heading in PRIORITY_HEADINGS if heading in prioritized]
+    opening = "\n\n".join(f"{heading}\n{text}" for heading, text in priority)
+    ordered = "\n\n".join([opening, *remainder]) if opening and remainder else opening or body
+    prefix = ordered[:keep].rstrip()
+    if len(opening) > keep:
+        # Rebalance the three opening fields if a long goal or next-step list would hide the others.
+        while priority:
+            overhead = sum(len(heading) + 1 for heading, _ in priority) + 2 * (len(priority) - 1)
+            room = keep - overhead
+            if room >= len(priority):
+                break
+            priority.pop()
+        if priority:
+            blocks = []
+            for index, (heading, text) in enumerate(priority):
+                excerpt = text[:room // (len(priority) - index)].rstrip()
+                blocks.append(f"{heading}\n{excerpt}")
+                room -= len(excerpt)
+            prefix = "\n\n".join(blocks)
+    return CARD_HEADER + prefix + CARD_MORE
+
+
 def build_pack(
     project: str,
     card: str | None,
@@ -136,7 +187,7 @@ def build_pack(
 
     baseline_section = ""
     if baseline:
-        baseline_section = "## 0 · 基线（稳定）\n" + baseline.strip() + "\n\n"
+        baseline_section = BASELINE_HEADER + baseline.strip() + "\n\n"
 
     facts_section = ""
     fact_lines: list[str] = []
@@ -155,7 +206,7 @@ def build_pack(
 
     card_section = ""
     if card and card.strip():
-        card_section = "## 2 · 当前状态\n" + card.strip() + "\n\n"
+        card_section = CARD_HEADER + card.strip() + "\n\n"
 
     # 「下一步」只在没有卡的时候单独列 —— 有卡时卡里已经有一段，重复一遍纯属浪费 token
     next_section = ""
@@ -174,18 +225,11 @@ def build_pack(
         "next": next_section,
     }
 
-    # 收缩顺序：next → facts（丢最旧、留最新）→ card（最后才动）。
-    # card 是「现在在干什么」，比任何一条历史事实都重要；以前先砍 card，
-    # 结果两个最活跃项目的 pack 里当前状态整段是空的（2026-11-06 实测）。
     limit_chars = int(budget_tokens * CHARS_PER_TOKEN)
     truncated: list[str] = []
 
     def total() -> int:
         return len(header) + sum(len(sections[k]) for k in SECTION_ORDER)
-
-    if total() > limit_chars and sections["next"]:
-        sections["next"] = ""
-        truncated.append("next")
 
     if total() > limit_chars and sections["facts"]:
         # 把预算切给 facts 的部分算出来（总量减去其余各段）
@@ -193,17 +237,20 @@ def build_pack(
         sections["facts"] = _shrink_facts(sections["facts"], budget_for_facts)
         truncated.append("facts")
 
-    if total() > limit_chars and sections["card"]:
-        keep = max(0, len(sections["card"]) - (total() - limit_chars))
-        if keep > 200:
-            sections["card"] = (
-                sections["card"][:keep].rstrip()
-                + "\n…（已截断，完整状态用 checkpoint_get）\n"
-            )
-        else:
-            # 只剩基线和卡都超预算时才真的放弃卡
-            sections["card"] = ""
-        truncated.append("card")
+    active = "card" if card_section else "next"
+    available = max(0, limit_chars - len(header))
+    if total() > limit_chars and baseline_section:
+        reserve = min(len(sections[active]), 640, available * 2 // 3)
+        keep = available - reserve - len(BASELINE_HEADER) - 4
+        if keep < len(baseline):
+            sections["baseline"] = BASELINE_HEADER + baseline[:keep].rstrip() + "…\n\n" if keep > 0 else ""
+            truncated.append("baseline")
+
+    if total() > limit_chars and sections[active]:
+        room = max(0, len(sections[active]) - (total() - limit_chars))
+        sections[active] = (_shrink_card(sections[active], room) if card_section
+                            else sections[active][:room].rstrip())
+        truncated.append(active)
 
     text = header + "".join(sections[k] for k in SECTION_ORDER)
     text = text.rstrip() + "\n"

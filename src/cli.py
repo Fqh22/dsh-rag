@@ -161,6 +161,7 @@ def main() -> int:
     p_dr.add_argument("--project", required=True)
     p_dr.add_argument("--promote", action="store_true")
     p_dr.add_argument("--drop", action="store_true")
+    p_dr.add_argument("--expected-revision")
 
     p_hk = sub.add_parser("hook")
     p_hk.add_argument("--text", default="")
@@ -273,6 +274,9 @@ def main() -> int:
         try:
             with s.handoff_update(args.project, args.expected_revision) as (revision, _):
                 mid = s.put_handoff(args.project, args.content, expected_revision=revision, publication=publication)
+        except projects_mod.HandoffConflict as exc:
+            emit({"ok": False, "error": str(exc), "publication": {"status": "conflict"}})
+            return 1
         except (OSError, ValueError) as exc:
             emit({"ok": False, "error": str(exc)})
             return 1
@@ -328,6 +332,9 @@ def main() -> int:
                         args.project, patch, session_id=args.session_id, expected_revision=revision,
                         publication=publication, reset_fields=file_only,
                     )
+            except projects_mod.HandoffConflict as exc:
+                emit({"ok": False, "error": str(exc), "publication": {"status": "conflict"}})
+                return 1
             except (OSError, ValueError) as exc:
                 emit({"ok": False, "error": str(exc)})
                 return 1
@@ -394,9 +401,19 @@ def main() -> int:
 
     elif args.cmd == "draft":
         if args.promote:
-            res = s.promote_draft(args.project)
-            emit({"ok": True, "promoted": bool(res),
-                  "checkpoint": None if not res else {"id": res[0], "created": res[1]}})
+            publication: dict[str, str] = {}
+            try:
+                res = s.promote_draft(args.project, expected_revision=args.expected_revision, publication=publication)
+            except projects_mod.HandoffConflict as exc:
+                emit({"ok": False, "promoted": False, "error": str(exc), "publication": {"status": "conflict"}})
+                return 1
+            if res is None:
+                emit({"ok": True, "promoted": False, "checkpoint": None})
+            else:
+                synced = publication["status"] == "synced"
+                emit({"ok": synced, "promoted": publication["status"] in ("synced", "manual"),
+                      "checkpoint": {"id": res[0], "created": res[1]}, "publication": publication})
+                return 0 if synced else 1
         elif args.drop:
             emit({"ok": True, "dropped": s.drop_draft(args.project)})
         else:
@@ -423,20 +440,9 @@ def main() -> int:
             emit({"ok": True, "items": rows, "stats": pages_mod.stats(conn)})
 
     elif args.cmd == "hook":
-        # 会话开场钩子：只回答「这句话像不像在说某个已登记的项目」，
-        # 不写库、不注入，由插件决定要不要把结果塞进 inbox。
-        #
-        # 2026-11-05 改：保留名（工作区/未归类）以前一律不匹配，理由是「零散会话」。
-        # 实测 26 个会话里 25 个都是从 default-workspace 发起、9357 步全在这里，
-        # 于是自动注入对用户真正的主战场全程失效（auto-inject.log 全是 unmatched）。
-        # 现在保留名也走同一套判断：只要真有交接卡或 checkpoint，就照常给指针。
-        # 副作用可控——没有卡时依旧不注入，不会平白多付 token。
-        import archive
-
         text = args.text or ""
-        project = s.normalize_project(archive.guess_project(text, args.cwd or ""))
-        # 预算要和模型真正读的包一致（默认 3000）。用 400 时事实会挤占全部预算，
-        # 交接卡被截成 0 token，报出去的 packVersion/packTokens 也就对不上了。
+        # 仅凭已校验的 cwd 定位项目；会话正文可能在讨论另一个项目。
+        project = projects_mod.project_from_cwd(args.cwd) or "工作区"
         pack = s.handoff_pack(project)
         if len(text.strip()) < 4 or not (pack.get("hasHandoff") or pack.get("checkpoint")):
             emit({"ok": True, "matched": False})

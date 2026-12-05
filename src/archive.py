@@ -291,13 +291,17 @@ def _draft_meta(store, sess: dict[str, Any], project: str) -> dict[str, Any]:
     if not files:
         # 用 ops_bash 改东西时拿不到路径，退而记录动作，别让草稿空空如也
         done += [f"动作：{a}" for a in sess["actions"][:3]]
-    return {
+    meta = {
         "baseline": base,
         "goal": goal,
         "done": done,
         "files": files,
         "session": sess["session_id"],
     }
+    writes = [call["seq"] for call in sess.get("calls", []) if call["kind"] == "write" and call.get("seq", 0) > 0]
+    if writes:
+        meta["source_refs"] = [{"session_id": sess["session_id"], "seq": seq} for seq in writes[:8]]
+    return meta
 
 
 def parse_session(path: Path) -> dict[str, Any] | None:
@@ -452,6 +456,11 @@ def summarize(sess: dict[str, Any]) -> str:
 
 
 def _project_of(sess: dict[str, Any]) -> str:
+    from projects import project_from_cwd
+
+    verified = project_from_cwd(sess["cwd"])
+    if verified is not None:
+        return verified
     blob = (
         "\n".join(sess["users"][:6])
         + "\n"

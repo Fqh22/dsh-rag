@@ -21,6 +21,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Iterable
 
 import numpy as np
@@ -352,7 +353,8 @@ class Store:
                 cp = self.get_checkpoint(project)
                 base = str((cp.meta or {}).get("baseline") or "").strip() if cp else ""
                 if base:
-                    md_content = f"## 基线（稳定）\n{base}\n\n---\n\n{content}"
+                    md_content = (projects_mod.CHECKPOINT_BASELINE_HEADER + base
+                                  + projects_mod.CHECKPOINT_CARD_SEPARATOR + content)
             except Exception:  # noqa: BLE001
                 pass
         status, detail = projects_mod.write_handoff_md(
@@ -401,11 +403,15 @@ class Store:
         """
         project = self.normalize_project(project)
         prev = self.get_checkpoint(project)
+        draft = self.get_draft(project)
+        if session_id is None and prev and not reset_fields:
+            session_id = prev.session_id
         meta: dict[str, Any] = dict(prev.meta) if prev and not reset_fields else {}
         for key in ("baseline", "goal"):
             if key in patch and patch[key] is not None:
                 meta[key] = str(patch[key]).strip()
-        for key in ("done", "doing", "next", "decisions", "pitfalls", "open_questions", "files"):
+        for key in ("done", "doing", "next", "decisions", "pitfalls", "open_questions", "files",
+                    "validation", "source_refs"):
             if key in patch and patch[key] is not None:
                 meta[key] = list(patch[key])
         ts = now_iso()
@@ -435,31 +441,26 @@ class Store:
                 if dup:
                     mid = int(dup["id"])
                     self._conn.execute(
-                        "UPDATE memories SET status='active', meta_json=?, updated_at=? WHERE id=?",
-                        (meta_json, ts, mid),
+                        "UPDATE memories SET status='active', meta_json=?, updated_at=?, session_id=? WHERE id=?",
+                        (meta_json, ts, session_id, mid),
                     )
                     body_changed = True
                 else:
                     body_changed = (prev.content or "") != card_text
                     self._conn.execute(
                         "UPDATE memories SET content=?, content_hash=?, meta_json=?, "
-                        "status='active', updated_at=?, source=? WHERE id=?",
-                        (card_text, new_hash, meta_json, ts, source, mid),
+                        "status='active', updated_at=?, source=?, session_id=? WHERE id=?",
+                        (card_text, new_hash, meta_json, ts, source, session_id, mid),
                     )
                     if body_changed:
                         self._fts_put(mid, title, card_text)
                 self._touch_project(project, ts)
 
-            # 一个项目只留一张生效 checkpoint；人工确认过状态后草稿就没意义了
+            # 一个项目只留一张生效 checkpoint。
             self._conn.execute(
                 "UPDATE memories SET status='superseded', superseded_by=?, updated_at=? "
                 "WHERE project=? AND kind='checkpoint' AND status='active' AND id != ?",
                 (mid, ts, project, mid),
-            )
-            self._conn.execute(
-                "UPDATE memories SET status='superseded', updated_at=? "
-                "WHERE project=? AND kind='checkpoint' AND status='draft'",
-                (ts, project),
             )
             self._conn.commit()
             if body_changed:
@@ -469,12 +470,23 @@ class Store:
             # 内容变了、甚至只是重建了同一行，向量都得跟上；
             # 否则语义检索会按旧内容把这条召回来。
             self._reembed(mid, title, card_text)
+        outcome = publication if publication is not None else {}
         if render_handoff:
             self.put_handoff(
                 project, card_text, session_id=session_id,
                 source=f"checkpoint#{mid}", meta={"checkpoint_id": mid},
-                expected_revision=expected_revision, publication=publication,
+                expected_revision=expected_revision, publication=outcome,
             )
+        if draft and (not render_handoff or outcome["status"] in ("synced", "manual")):
+            # Keep a failed publication retryable, and keep any draft replaced during the write.
+            draft_meta = json.dumps(draft.meta, ensure_ascii=False, sort_keys=True)
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE memories SET status='superseded', updated_at=? "
+                    "WHERE id=? AND status='draft' AND meta_json=? AND session_id IS ?",
+                    (ts, draft.id, draft_meta, draft.session_id),
+                )
+                self._conn.commit()
         return mid, created, card_text
 
     def get_baseline(self, project: str) -> str:
@@ -514,7 +526,7 @@ class Store:
         text = card_mod.render_card(project, payload)
         meta_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
-        with self._lock:
+        with projects_mod.handoff_lock(projects_mod.handoff_path(project)), self._lock:
             prev = self.get_draft(project)
             if prev is not None:
                 mid = prev.id
@@ -526,8 +538,8 @@ class Store:
                 if not dup:
                     self._conn.execute(
                         "UPDATE memories SET content=?, content_hash=?, meta_json=?, "
-                        "status='draft', updated_at=?, source=? WHERE id=?",
-                        (text, h, meta_json, ts, source, mid),
+                        "status='draft', updated_at=?, source=?, session_id=? WHERE id=?",
+                        (text, h, meta_json, ts, source, session_id, mid),
                     )
                     self._fts_put(mid, "项目状态草稿", text)
                     self._invalidate_vec_cache()
@@ -559,20 +571,19 @@ class Store:
     def promote_draft(
         self, project: str, session_id: str | None = None, *,
         expected_revision: str | None = None, publication: dict[str, str] | None = None,
-        reset_fields: bool = False,
     ) -> tuple[int, bool, str] | None:
         """把草稿并入生效状态（草稿字段优先），然后作废草稿。"""
         project = self.normalize_project(project)
-        draft = self.get_draft(project)
-        if not draft:
+        if not self.get_draft(project):
             return None
-        patch = {k: v for k, v in draft.meta.items() if k not in ("draft", "updated_at")}
-        result = self.checkpoint_put(
-            project, patch, session_id=session_id, source="draft-promote",
-            expected_revision=expected_revision, publication=publication, reset_fields=reset_fields,
-        )
-        self.drop_draft(project)
-        return result
+        with self.handoff_update(project, expected_revision) as (revision, file_only):
+            draft = self.get_draft(project)
+            if not draft:
+                return None
+            return self.checkpoint_put(
+                project, draft.meta, session_id=session_id or draft.session_id, source="draft-promote",
+                expected_revision=revision, publication=publication, reset_fields=file_only,
+            )
 
     # --------------------------------------------------------------- 归档/恢复
     def archive_memories(self, ids: list[int]) -> int:
@@ -1068,15 +1079,24 @@ class Store:
         # 写一句「别信这些 facts」是没用的——模型没有执行者，而注入是自动的。
         authority = self.project_authority()
         facts = self.facts_for_pack(project, fact_limit) if authority else []
+        card = published if published is not None else h.content if h else None
+        checkpoint = cp.meta if cp and published is None else None
+        if published is not None:
+            parts = projects_mod.checkpoint_handoff_parts(published)
+            if parts is not None:
+                baseline, card = parts
+                checkpoint = {"baseline": baseline}
         pack = card_mod.build_pack(
             project,
-            card=published if published is not None else h.content if h else None,
-            checkpoint=cp.meta if cp and published is None else None,
+            card=card,
+            checkpoint=checkpoint,
             facts=[m.as_dict() for m in facts],
             budget_tokens=budget_tokens,
             with_meta=with_meta,
         )
         sess = self.latest_session(project)
+        if sess and projects_mod.project_from_cwd(sess.get("cwd")) != project:
+            sess = None
         pack["project"] = project
         pack["projectAuthority"] = authority
         pack["hasHandoff"] = published is not None or bool(h)
@@ -1258,17 +1278,27 @@ class Store:
             it["reserved"] = reserved
             # 保留名（工作区/未归类）本来就没有目录，不能标成「孤儿」——
             # 否则面板会给出「清理」按钮，一点就把零散会话的记忆删了。
-            it["hasDir"] = reserved or projects_mod.project_dir(it["project"]) is not None
+            directory = projects_mod.project_dir(it["project"])
+            it["hasDir"] = reserved or directory is not None
             try:
                 it["mdPath"] = str(projects_mod.handoff_path(it["project"]))
             except Exception:  # noqa: BLE001
                 it["mdPath"] = None
+            if directory is not None:
+                target = directory / "HANDOFF.md"
+                try:
+                    markdown, _ = projects_mod.read_handoff_md(target)
+                    if markdown is not None:
+                        lines = markdown.strip().splitlines()
+                        preview = next((line for line in lines if line and not line.startswith("<!--")), "")
+                        updated = datetime.fromtimestamp(target.stat().st_mtime).astimezone().isoformat()
+                        it["handoffs"] = 1
+                        it["handoff"] = {"preview": preview[:80], "length": len(markdown), "updated_at": updated}
+                        it["last_update"] = max(updated, it["last_update"] or "")
+                except (OSError, UnicodeError):
+                    pass
 
-        # 排序（sort 是稳定的，所以从次要键往主要键排）：
-        # 1) 最近更新的在前  2) 有交接卡的在前  3) 有内容的在前
-        out.sort(key=lambda x: x["last_update"] or "", reverse=True)
-        out.sort(key=lambda x: 0 if x["handoff"] else 1)
-        out.sort(key=lambda x: 0 if x["total"] else 1)
+        out.sort(key=lambda x: (bool(x["handoff"]), bool(x["total"]), x["last_update"] or ""), reverse=True)
         return out
 
     def delete_project(self, project: str) -> int:

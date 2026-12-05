@@ -46,13 +46,14 @@ bash scripts/install.sh
      "goal": "完成导入流程",
      "done": ["已验证样例可正常导入"],
      "next": ["用空文件验证错误提示"],
-     "files": ["tests/fixtures/import.csv"]
+     "validation": ["样例导入测试通过，输出与预期一致"],
+     "files": [{"path": "tests/fixtures/import.csv", "why": "已验证的输入样例"}]
    }
    ```
 
 3. 查看 `publication.status`。`synced` 表示看板已发布，`conflict` 时重读并合并，`manual` 表示手工维护的文件正文需要人工更新。下次会话再次调用 `handoff_pack`。
 
-项目目录存在时，服务从项目根的 `HANDOFF.md` 读取已发布状态。结构化字段和待确认草稿可用 `checkpoint_get` 查阅。会话归档推断的项目归属默认关闭长期事实自动注入。项目名尚未核验时，检索历史记忆可使用不带 `project` 的 `recall`。
+项目目录存在时，服务从项目根的 `HANDOFF.md` 读取已发布状态。结构化字段和待确认草稿可用 `checkpoint_get` 查阅。已知原文事件位置时，可补充 `source_refs`，每条记录包含 `session_id` 和 `seq`。开场提示根据实际工作目录选择项目。目录无法确认项目时，可以读取工作区交接卡或手动指定项目。项目名尚未核验时，检索历史记忆可使用不带 `project` 的 `recall`。
 
 ## 数据与隐私
 

@@ -7,7 +7,7 @@
 | 会话开场 | `handoff_pack(project, budget_tokens?, with_meta?)` | 读取分层上下文包、看板版本和续接建议 |
 | 查看正文 | `handoff_get(project)` | 优先读取项目根的 `HANDOFF.md`，缺失时查看 SQLite 中的旧交接 |
 | 查看结构化状态 | `checkpoint_get(project)` | 查看 SQLite 中的状态字段和归档草稿 |
-| 更新状态 | `checkpoint_put(project, expected_revision?, baseline?, goal?, done?, doing?, next?, files?, open_questions?, session_id?)` | 提交确认过的字段并发布看板 |
+| 更新状态 | `checkpoint_put(project, expected_revision?, …)` | 提交目标、下一步、验收、文件和事件指针并发布看板 |
 | 更新正文 | `handoff_put(project, content, expected_revision?, session_id?)` | 保存 Markdown 交接正文并发布看板 |
 | 采纳草稿 | `checkpoint_promote(project, expected_revision?)` | 将归档草稿合并到结构化状态 |
 | 检索 | `recall(query, project?, limit?, kinds?)` | 关键词和可用向量合并排序。会话归属未经核验时，省略项目过滤 |
@@ -16,6 +16,8 @@
 | 长文档 | `pages_index`、`pages_search` | 按项目列出页面摘要或检索段落 |
 
 工具参数以 MCP 客户端返回的 `tools/list` 为准。DSH 安装器将服务名配置为 `rag`，因此会显示为 `mcp__rag__handoff_pack` 等名称。
+
+`validation` 是已执行的检查及结果列表。`files` 每项可含 `path` 和 `why`，已有的路径字符串也可读取。`source_refs` 每项提供 `session_id` 和非负整数 `seq`，需要定位到已知原文事件。归档草稿可以带来自写入事件的指针，确认后再采纳。
 
 ### 看板版本与发布结果
 
@@ -26,7 +28,9 @@
 | `synced` | 看板写入成功 |
 | `manual` | 状态已入库，原有手工看板由其作者维护 |
 | `conflict` | 重新读取看板，合并双方确认的内容后带新版本重试 |
-| `failed` | 检查返回的路径或错误。SQLite 更新和文件发布各有结果，重试前先读两处 |
+| `failed` | 检查返回的路径或错误。SQLite 可能已更新，已发布看板仍保留原值。采纳失败时草稿会保留，用重新读取的版本重试 |
+
+本地 CLI 采纳草稿使用同一套版本检查。更新现有托管看板前，用 `handoff --project my-project` 读取 `revision`，再运行 `python src/cli.py draft --project my-project --promote --expected-revision <revision>`。检查返回的 `publication.status`。
 
 没有项目目录时，MCP 读取 SQLite，写入可导出到 `DSH_RAG_HANDOFFS_ROOT`。该导出目录用于保存可读副本。需要跨客户端共享正式看板时，应将项目放在已配置的项目根下。
 

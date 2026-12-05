@@ -97,6 +97,10 @@ def main() -> int:
             "SELECT project, title FROM memories WHERE kind='session'").fetchall()
         projects = {r["project"] for r in rows}
         check("项目归属收敛到 demo", projects == {"demo"}, str(projects))
+        other = _ISO / "projects" / "other"
+        other.mkdir()
+        sample = {"cwd": str(other), "users": ["compare demo"], "actions": [], "assistants": []}
+        check("归档优先采用可核验的 cwd", archive._project_of(sample) == "other")
         check("标题带「会话归档：」前缀",
               all(r["title"].startswith("会话归档：") for r in rows))
 
@@ -116,6 +120,11 @@ def main() -> int:
         draft = s.get_draft("demo")
         check("草稿带 session 标记", draft is not None and draft.meta.get("session") == "sess-compact",
               str((draft.meta or {}).get("session") if draft else None))
+        if draft:
+            sample = {"session_id": "source-session", "users": [], "created_at": "2026-01-01",
+                      "title": "fixture", "actions": [], "calls": [{"kind": "write", "seq": 17}]}
+            refs = archive._draft_meta(s, sample, "demo")["source_refs"]
+            check("草稿从归档写入事件取得来源指针", refs == [{"session_id": "source-session", "seq": 17}])
         plain = s._conn.execute(
             "SELECT COUNT(*) c FROM memories WHERE kind='checkpoint' AND status='draft' "
             "AND content LIKE '%最小会话%'").fetchone()["c"]
